@@ -1,0 +1,1242 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>ESP32-S3-N16R8 控制面板</title>
+<style>
+  * { box-sizing: border-box; }
+  /* ---------- 暗色主题（默认） ---------- */
+  :root {
+    color-scheme: dark;
+    --bg: #0a0f1e;
+    --bg-image:
+      radial-gradient(1000px 520px at 12% -10%, #17294f 0%, transparent 62%),
+      radial-gradient(820px 480px at 108% 4%, #1c1847 0%, transparent 58%);
+    --panel: #111a2e;
+    --card-bg: linear-gradient(180deg, rgba(255, 255, 255, .035), rgba(255, 255, 255, .008)), var(--panel);
+    --panel-soft: rgba(255, 255, 255, .025);
+    --line: #22304d;
+    --line-soft: #1a2640;
+    --text: #e8eefb;
+    --text-soft: #c9d6ef;
+    --heading: #d5e3ff;
+    --muted: #8b9ab6;
+    --accent: #38bdf8;
+    --accent2: #818cf8;
+    --on-accent: #05101f;
+    --focus-ring: rgba(56, 189, 248, .16);
+    --input-bg: #0c1426;
+    --ok: #34d399;
+    --ok-soft: rgba(52, 211, 153, .12);
+    --warn: #fbbf24;
+    --warn-soft: rgba(251, 191, 36, .08);
+    --warn-border: rgba(251, 191, 36, .35);
+    --bad: #f87171;
+    --bad-soft: rgba(248, 113, 113, .1);
+    --bad-border: rgba(248, 113, 113, .4);
+    --pill-ok-color: #06231b;
+    --pill-ok-bg: linear-gradient(135deg, #34d399, #2dd4bf);
+    --soft-accent: rgba(56, 189, 248, .05);
+    --ap-hover-bg: rgba(56, 189, 248, .07);
+    --ap-hover-border: rgba(56, 189, 248, .5);
+    --bar-off: #2b3a58;
+    --chip-bg: rgba(129, 140, 248, .08);
+    --chip-border: rgba(129, 140, 248, .2);
+    --swatch-border: rgba(255, 255, 255, .18);
+    --backdrop: rgba(4, 9, 20, .72);
+    --modal-bg: linear-gradient(180deg, rgba(255, 255, 255, .05), rgba(255, 255, 255, .015)), #121c32;
+    --logo-shadow: 0 6px 18px rgba(56, 189, 248, .35);
+    --shadow: 0 12px 32px rgba(0, 0, 0, .35);
+    --modal-shadow: 0 24px 60px rgba(0, 0, 0, .55);
+    --seg-active-shadow: none;
+    --option-bg: #121c32;
+  }
+  /* ---------- 亮色主题 ---------- */
+  html[data-theme="light"] {
+    color-scheme: light;
+    --bg: #f2f5fb;
+    --bg-image:
+      radial-gradient(1000px 520px at 12% -10%, #dbeafe 0%, transparent 62%),
+      radial-gradient(820px 480px at 108% 4%, #e0e7ff 0%, transparent 58%);
+    --panel: #ffffff;
+    --card-bg: linear-gradient(180deg, #ffffff, #fbfcff);
+    --panel-soft: #f6f8fc;
+    --line: #d8e1ef;
+    --line-soft: #e6ecf5;
+    --text: #101b33;
+    --text-soft: #33415c;
+    --heading: #17264a;
+    --muted: #63718a;
+    --accent: #0284c7;
+    --accent2: #6366f1;
+    --on-accent: #ffffff;
+    --focus-ring: rgba(2, 132, 199, .18);
+    --input-bg: #ffffff;
+    --ok: #059669;
+    --ok-soft: rgba(5, 150, 105, .12);
+    --warn: #b45309;
+    --warn-soft: rgba(217, 119, 6, .1);
+    --warn-border: rgba(180, 83, 9, .3);
+    --bad: #dc2626;
+    --bad-soft: rgba(220, 38, 38, .08);
+    --bad-border: rgba(220, 38, 38, .3);
+    --pill-ok-color: #ffffff;
+    --pill-ok-bg: linear-gradient(135deg, #10b981, #14b8a6);
+    --soft-accent: rgba(2, 132, 199, .055);
+    --ap-hover-bg: rgba(2, 132, 199, .06);
+    --ap-hover-border: rgba(2, 132, 199, .45);
+    --bar-off: #cbd5e1;
+    --chip-bg: rgba(99, 102, 241, .07);
+    --chip-border: rgba(99, 102, 241, .22);
+    --swatch-border: rgba(15, 23, 42, .18);
+    --backdrop: rgba(15, 23, 42, .45);
+    --modal-bg: #ffffff;
+    --logo-shadow: 0 6px 18px rgba(2, 132, 199, .28);
+    --shadow: 0 10px 28px rgba(30, 64, 120, .10);
+    --modal-shadow: 0 24px 60px rgba(15, 23, 42, .25);
+    --seg-active-shadow: 0 4px 12px rgba(2, 132, 199, .28);
+    --option-bg: #ffffff;
+  }
+  html, body { margin: 0; padding: 0; }
+  html { background: var(--bg); }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+    color: var(--text);
+    line-height: 1.5;
+    min-height: 100vh;
+    background: var(--bg-image), var(--bg);
+    transition: background-color .2s, color .2s;
+  }
+  header {
+    max-width: 1160px; margin: 0 auto; padding: 22px 18px 8px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 11px; font-size: 19px; font-weight: 700; letter-spacing: .2px; }
+  .logo {
+    width: 34px; height: 34px; border-radius: 10px; flex: none;
+    background: linear-gradient(135deg, var(--accent), var(--accent2));
+    color: var(--on-accent); font-weight: 800; font-size: 14px; display: grid; place-items: center;
+    box-shadow: var(--logo-shadow);
+  }
+  .brand small { display: block; font-size: 12px; font-weight: 400; color: var(--muted); }
+  .head-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .pill {
+    font-size: 12.5px; padding: 6px 12px; border-radius: 999px; border: 1px solid var(--line);
+    background: var(--panel-soft); color: var(--muted); white-space: nowrap;
+  }
+  .pill.ok { color: var(--pill-ok-color); background: var(--pill-ok-bg); border-color: transparent; font-weight: 600; }
+  .pill.warn { color: var(--warn); border-color: var(--warn-border); background: var(--warn-soft); }
+  .pill.bad { color: var(--bad); border-color: var(--bad-border); background: var(--bad-soft); }
+  .theme-toggle {
+    display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
+    font-family: inherit; line-height: 1.4; transition: border-color .15s, color .15s, background .15s;
+  }
+  .theme-toggle:hover { color: var(--text); border-color: var(--accent); }
+  .theme-toggle .ico { font-size: 13px; line-height: 1; }
+
+  main {
+    max-width: 1160px; margin: 0 auto; padding: 10px 18px 20px;
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px;
+  }
+  .span2 { grid-column: 1 / -1; }
+  .card {
+    min-width: 0; padding: 18px; border-radius: 18px; border: 1px solid var(--line);
+    background: var(--card-bg);
+    box-shadow: var(--shadow);
+    transition: background-color .2s, border-color .2s;
+  }
+  .card h2 {
+    margin: 0 0 14px; font-size: 15px; font-weight: 650; color: var(--heading);
+    display: flex; align-items: center; gap: 9px;
+  }
+  .card h2::before {
+    content: ""; width: 4px; height: 15px; border-radius: 2px;
+    background: linear-gradient(180deg, var(--accent), var(--accent2));
+  }
+  .hint { color: var(--muted); font-size: 12.5px; }
+  .muted { color: var(--muted); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace; }
+
+  /* Wi-Fi panel */
+  .wifi-top { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+  .state-badge { font-size: 13px; font-weight: 650; padding: 4px 10px; border-radius: 8px; background: var(--ok-soft); color: var(--ok); }
+  .state-badge.warn { background: var(--warn-soft); color: var(--warn); }
+  .net-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px; }
+  .mini { background: var(--panel-soft); border: 1px solid var(--line-soft); border-radius: 12px; padding: 9px 11px; min-width: 0; }
+  .mini .k { font-size: 11.5px; color: var(--muted); margin-bottom: 2px; }
+  .mini .v { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ap-box {
+    display: flex; gap: 8px 18px; flex-wrap: wrap; align-items: center;
+    font-size: 12.5px; color: var(--muted); padding: 9px 12px; margin-bottom: 14px;
+    border-radius: 12px; border: 1px dashed var(--line); background: var(--soft-accent);
+  }
+  .ap-box b { color: var(--text); font-weight: 600; }
+  .form-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; }
+  .field { flex: 1 1 190px; min-width: 0; }
+  .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; }
+  input[type=text], input[type=password], select {
+    width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line);
+    background: var(--input-bg); color: var(--text); font-size: 14px; outline: none;
+    transition: border-color .15s, box-shadow .15s, background-color .2s, color .2s;
+  }
+  input::placeholder { color: var(--muted); opacity: .8; }
+  select option { background: var(--option-bg); color: var(--text); }
+  input[type=text]:focus, input[type=password]:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--focus-ring); }
+  .btn {
+    border: none; cursor: pointer; border-radius: 10px; padding: 10px 15px; font-size: 13.5px; font-weight: 650;
+    color: var(--on-accent); background: linear-gradient(135deg, var(--accent), var(--accent2));
+    transition: filter .15s, transform .05s; white-space: nowrap;
+  }
+  .btn:hover { filter: brightness(1.08); }
+  .btn:active { transform: translateY(1px); }
+  .btn:disabled { opacity: .5; cursor: default; filter: none; }
+  .btn.ghost { background: transparent; color: var(--text); border: 1px solid var(--line); font-weight: 500; }
+  .btn.ghost:hover { border-color: var(--accent); }
+  .btn.danger { background: var(--bad-soft); color: var(--bad); border: 1px solid var(--bad-border); }
+  .btn.small { padding: 6px 10px; font-size: 12px; border-radius: 8px; }
+  .msg { margin-top: 10px; font-size: 13px; min-height: 19px; color: var(--muted); }
+  .msg.ok { color: var(--ok); }
+  .msg.bad { color: var(--bad); }
+
+  /* Scanner */
+  .scan-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+  .scan-list { display: flex; flex-direction: column; gap: 7px; max-height: 330px; overflow: auto; padding-right: 4px; }
+  .ap {
+    display: flex; align-items: center; gap: 11px; padding: 8px 10px; border-radius: 12px;
+    border: 1px solid var(--line-soft); background: var(--panel-soft);
+    cursor: pointer; transition: border-color .15s, background .15s;
+  }
+  .ap:hover { border-color: var(--ap-hover-border); background: var(--ap-hover-bg); }
+  .ap:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .ap.disabled { cursor: default; opacity: .65; }
+  .ap.disabled:hover { border-color: var(--line-soft); background: var(--panel-soft); }
+  .ap-main { flex: 1; min-width: 0; }
+  .ap-ssid { font-size: 13.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ap-meta { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ap-rssi { font-size: 12.5px; color: var(--text-soft); flex: none; font-variant-numeric: tabular-nums; }
+  .ap-rssi small { color: var(--muted); font-size: 10.5px; }
+  .bars { display: flex; align-items: flex-end; gap: 2px; height: 18px; flex: none; }
+  .bars i { width: 4px; border-radius: 2px; background: var(--bar-off); }
+  .bars i:nth-child(1) { height: 5px; } .bars i:nth-child(2) { height: 9px; }
+  .bars i:nth-child(3) { height: 13px; } .bars i:nth-child(4) { height: 17px; }
+  .bars[data-level="1"] i:nth-child(-n+1),
+  .bars[data-level="2"] i:nth-child(-n+2) { background: var(--warn); }
+  .bars[data-level="3"] i:nth-child(-n+3),
+  .bars[data-level="4"] i:nth-child(-n+4) { background: var(--ok); }
+  .empty { color: var(--muted); font-size: 13px; padding: 14px 4px; text-align: center; }
+
+  /* LED */
+  .seg {
+    display: flex; gap: 5px; padding: 4px; border-radius: 12px;
+    background: var(--input-bg); border: 1px solid var(--line); margin-bottom: 14px;
+  }
+  .seg button {
+    flex: 1; padding: 8px 6px; border: none; border-radius: 9px; background: transparent;
+    color: var(--muted); font-size: 13px; cursor: pointer; font-weight: 500;
+  }
+  .seg button.active {
+    background: linear-gradient(135deg, var(--accent), var(--accent2)); color: var(--on-accent);
+    font-weight: 700; box-shadow: var(--seg-active-shadow);
+  }
+  .led-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+  .led-row .lbl { width: 62px; font-size: 12.5px; color: var(--muted); flex: none; }
+  input[type=color] {
+    width: 44px; height: 32px; padding: 0; border: 1px solid var(--line); border-radius: 9px;
+    background: var(--input-bg); cursor: pointer;
+  }
+  .swatches { display: flex; gap: 7px; flex-wrap: wrap; }
+  .swatch { width: 24px; height: 24px; border-radius: 7px; border: 1px solid var(--swatch-border); cursor: pointer; padding: 0; }
+  .swatch:hover { transform: scale(1.1); }
+  input[type=range] { flex: 1; accent-color: var(--accent); min-width: 120px; }
+  #ledBrightnessVal { width: 42px; text-align: right; font-size: 13px; color: var(--text-soft); font-variant-numeric: tabular-nums; }
+  #ledPin { width: auto; flex: 1; max-width: 210px; }
+  .led-status {
+    margin-top: 4px; padding: 9px 12px; border-radius: 11px; font-size: 12.5px; color: var(--text-soft);
+    background: var(--chip-bg); border: 1px solid var(--chip-border);
+  }
+
+  /* Board info */
+  .kv-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; margin-bottom: 14px; }
+  .kv-item { padding: 10px 12px; border-radius: 13px; background: var(--panel-soft); border: 1px solid var(--line-soft); min-width: 0; }
+  .kv-item .k { font-size: 11.5px; color: var(--muted); margin-bottom: 2px; }
+  .kv-item .v { font-size: 14.5px; font-weight: 650; overflow-wrap: anywhere; }
+  .kv-item .v.ok { color: var(--ok); }
+  .kv-item .s { font-size: 11.5px; color: var(--muted); margin-top: 2px; overflow-wrap: anywhere; }
+  #bMac { font-size: 12.5px; letter-spacing: -.2px; white-space: nowrap; }
+  .actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 12px; }
+  .tile { padding: 11px 13px; border-radius: 13px; background: var(--panel-soft); border: 1px solid var(--line-soft); }
+  .tile .t { font-size: 12px; color: var(--muted); margin-bottom: 3px; }
+  .tile .m { font-size: 14px; font-weight: 650; }
+  .tile .m.ok { color: var(--ok); } .tile .m.bad { color: var(--bad); }
+  .tile .s { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+  #selftestOut:empty { display: none; }
+
+  /* Connect modal */
+  .modal-backdrop {
+    position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; padding: 18px;
+    background: var(--backdrop); backdrop-filter: blur(4px);
+  }
+  .modal-backdrop[hidden] { display: none; }
+  .modal {
+    width: min(430px, 100%); border-radius: 18px; padding: 18px;
+    background: var(--modal-bg);
+    border: 1px solid var(--line); box-shadow: var(--modal-shadow);
+  }
+  .modal-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; margin-bottom: 14px; }
+  .modal-title { font-size: 17px; font-weight: 700; overflow-wrap: anywhere; }
+  .modal-sub { font-size: 12px; color: var(--muted); margin-top: 3px; overflow-wrap: anywhere; }
+  .icon-btn {
+    flex: none; width: 30px; height: 30px; border-radius: 9px; border: 1px solid var(--line);
+    background: transparent; color: var(--muted); cursor: pointer; font-size: 13px; line-height: 1;
+  }
+  .icon-btn:hover { color: var(--text); border-color: var(--accent); }
+  .modal-body .field { margin-bottom: 4px; }
+  .pass-wrap { position: relative; }
+  .pass-wrap input { padding-right: 58px; }
+  .eye {
+    position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+    background: transparent; border: none; color: var(--accent); font-size: 12px;
+    cursor: pointer; padding: 5px 7px; border-radius: 7px;
+  }
+  .eye:hover { background: var(--soft-accent); }
+  .modal-msg { margin: 10px 0 0; min-height: 19px; }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }
+  .modal-actions .btn { min-width: 96px; }
+
+  footer { max-width: 1160px; margin: 0 auto; padding: 0 18px 26px; color: var(--muted); font-size: 12px; display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+
+  @media (max-width: 860px) {
+    main { grid-template-columns: 1fr; }
+    .span2 { grid-column: auto; }
+    .net-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 520px) {
+    .brand { font-size: 16px; }
+    .card { padding: 15px; }
+  }
+</style>
+<script>
+  /* 尽早应用主题，避免页面闪烁：优先使用用户保存的选择，否则跟随系统 */
+  (function () {
+    var t = null;
+    try { t = localStorage.getItem('esp32s3-panel-theme'); } catch (e) {}
+    if (t !== 'light' && t !== 'dark') {
+      t = (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark';
+    }
+    document.documentElement.dataset.theme = t;
+    document.documentElement.style.colorScheme = t;
+  })();
+</script>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <div class="logo">S3</div>
+    <div>ESP32-S3-N16R8 控制面板<small>板载自检 · Wi-Fi 扫描 · 网页仪表盘</small></div>
+  </div>
+  <div class="head-right">
+    <button type="button" class="pill theme-toggle" id="themeToggle" aria-label="切换亮色/暗色模式" title="切换亮色/暗色模式">
+      <span class="ico" id="themeIco">☀</span><span id="themeLabel">亮色</span>
+    </button>
+    <div id="netPill" class="pill">连接中…</div>
+  </div>
+</header>
+
+<main>
+  <!-- Wi-Fi 状态与连接 -->
+  <section class="card span2" id="wifiCard">
+    <h2>Wi-Fi 状态与连接</h2>
+    <div class="wifi-top">
+      <span id="wifiState" class="state-badge">—</span>
+      <span class="hint">ESP32-S3 仅支持 2.4GHz Wi-Fi。SoftAP 始终开启，即使已连上路由器也可通过热点访问。</span>
+    </div>
+    <div class="net-grid">
+      <div class="mini"><div class="k">当前 Wi-Fi（SSID）</div><div class="v" id="wifiSsidNow">—</div></div>
+      <div class="mini"><div class="k">路由器分配的 IP</div><div class="v mono" id="wifiIp">—</div></div>
+      <div class="mini"><div class="k">信号强度</div><div class="v" id="wifiRssi">—</div></div>
+      <div class="mini"><div class="k">最近断开原因</div><div class="v" id="wifiReason">—</div></div>
+    </div>
+    <div class="ap-box">
+      <span>管理热点：<b id="apSsid">ESP32S3-Panel</b></span>
+      <span>密码：<b id="apPass">esp32s3ap</b></span>
+      <span>地址：<b class="mono" id="apIp">http://192.168.4.1</b></span>
+    </div>
+    <form id="wifiForm" autocomplete="off">
+      <div class="form-row">
+        <div class="field">
+          <label for="wifiSsid">Wi-Fi 名称（2.4GHz）</label>
+          <input type="text" id="wifiSsid" maxlength="32" placeholder="例如 MyHome-2.4G" spellcheck="false">
+        </div>
+        <div class="field">
+          <label for="wifiPass">密码（开放网络留空）</label>
+          <input type="password" id="wifiPass" maxlength="63" placeholder="8–63 个字符">
+        </div>
+        <button type="submit" class="btn" id="wifiConnectBtn">连接并保存</button>
+        <button type="button" class="btn danger" id="wifiForgetBtn">忘记已保存网络</button>
+      </div>
+    </form>
+    <div class="msg" id="wifiMsg">在右侧「Wi-Fi 扫描器」中点击一个网络即可输入密码直接连接；隐藏网络可在下方手动输入。</div>
+  </section>
+
+  <!-- Wi-Fi 扫描 -->
+  <section class="card" id="scanCard">
+    <h2>Wi-Fi 扫描器</h2>
+    <div class="scan-head">
+      <button type="button" class="btn" id="scanBtn">开始扫描</button>
+      <span class="hint" id="scanStatus">尚未扫描</span>
+    </div>
+    <div class="hint" style="margin-bottom:10px">点击任意网络即可输入密码并直接连接，无需手动输入 Wi-Fi 名称。</div>
+    <div class="scan-list" id="scanList"></div>
+  </section>
+
+  <!-- RGB LED -->
+  <section class="card" id="ledCard">
+    <h2>板载 RGB LED 控制</h2>
+    <div class="seg" id="ledModes">
+      <button type="button" data-mode="off">关闭</button>
+      <button type="button" data-mode="solid">常亮</button>
+      <button type="button" data-mode="breath">呼吸</button>
+      <button type="button" data-mode="rainbow">彩虹</button>
+    </div>
+    <div class="led-row">
+      <span class="lbl">颜色</span>
+      <input type="color" id="ledColor" value="#00a5ff" aria-label="颜色">
+      <div class="swatches" id="presets">
+        <button type="button" class="swatch" data-color="#ff3b3b" style="background:#ff3b3b" title="红"></button>
+        <button type="button" class="swatch" data-color="#22c55e" style="background:#22c55e" title="绿"></button>
+        <button type="button" class="swatch" data-color="#3b82f6" style="background:#3b82f6" title="蓝"></button>
+        <button type="button" class="swatch" data-color="#00e5ff" style="background:#00e5ff" title="青"></button>
+        <button type="button" class="swatch" data-color="#a855f7" style="background:#a855f7" title="紫"></button>
+        <button type="button" class="swatch" data-color="#ffb46b" style="background:#ffb46b" title="暖光"></button>
+        <button type="button" class="swatch" data-color="#ffffff" style="background:#ffffff" title="白"></button>
+      </div>
+    </div>
+    <div class="led-row">
+      <span class="lbl">亮度</span>
+      <input type="range" id="ledBrightness" min="0" max="100" value="50" aria-label="亮度">
+      <span id="ledBrightnessVal">50%</span>
+    </div>
+    <div class="led-row">
+      <span class="lbl">数据引脚</span>
+      <select id="ledPin" aria-label="LED GPIO">
+        <option value="48">GPIO48（常见默认）</option>
+        <option value="38">GPIO38（部分版本）</option>
+        <option value="47">GPIO47</option>
+        <option value="21">GPIO21</option>
+        <option value="14">GPIO14</option>
+        <option value="13">GPIO13</option>
+        <option value="12">GPIO12</option>
+        <option value="11">GPIO11</option>
+        <option value="10">GPIO10</option>
+        <option value="9">GPIO9</option>
+        <option value="8">GPIO8</option>
+        <option value="7">GPIO7</option>
+        <option value="6">GPIO6</option>
+        <option value="5">GPIO5</option>
+        <option value="4">GPIO4</option>
+        <option value="2">GPIO2</option>
+        <option value="1">GPIO1</option>
+      </select>
+      <span class="hint">灯不亮或颜色不对时可换 38 等引脚试试</span>
+    </div>
+    <div class="led-status" id="ledStatus">等待设备信息…</div>
+    <div class="msg" id="ledMsg"></div>
+  </section>
+
+  <!-- 板子自检 -->
+  <section class="card span2" id="boardCard">
+    <h2>板子自检信息</h2>
+    <div class="kv-grid">
+      <div class="kv-item"><div class="k">芯片</div><div class="v" id="bChip">—</div><div class="s" id="bChipSub"></div></div>
+      <div class="kv-item"><div class="k">CPU 主频</div><div class="v" id="bCpu">—</div><div class="s" id="bCpuSub"></div></div>
+      <div class="kv-item"><div class="k">Flash 容量</div><div class="v" id="bFlash">—</div><div class="s">N16 规格</div></div>
+      <div class="kv-item"><div class="k">PSRAM 容量</div><div class="v" id="bPsram">—</div><div class="s" id="bPsramSub"></div></div>
+      <div class="kv-item"><div class="k">内部 RAM</div><div class="v" id="bRam">—</div><div class="s" id="bRamSub"></div></div>
+      <div class="kv-item"><div class="k">总空闲堆（含 PSRAM）</div><div class="v" id="bHeap">—</div><div class="s">动态分配可用内存</div></div>
+      <div class="kv-item"><div class="k">芯片温度</div><div class="v" id="bTemp">—</div><div class="s">内部温度传感器</div></div>
+      <div class="kv-item"><div class="k">MAC 地址</div><div class="v mono" id="bMac">—</div><div class="s">Wi-Fi STA</div></div>
+      <div class="kv-item"><div class="k">软件环境</div><div class="v" id="bIdf">—</div><div class="s" id="bIdfSub"></div></div>
+      <div class="kv-item"><div class="k">运行时间</div><div class="v" id="bUptime">—</div><div class="s" id="bUptimeSub"></div></div>
+    </div>
+    <div class="actions">
+      <button type="button" class="btn" id="selftestBtn">运行内存自检</button>
+      <button type="button" class="btn ghost" id="rebootBtn">重启设备</button>
+      <span class="hint" id="boardUpdated"></span>
+    </div>
+    <div class="tiles" id="selftestOut"></div>
+  </section>
+</main>
+
+<footer>
+  <span>ESP32-S3-N16R8 · ESP-IDF 5.5.4 · 数据每 3 秒自动刷新</span>
+  <span id="updated">等待首次刷新…</span>
+</footer>
+
+<!-- 连接 Wi-Fi 弹窗 -->
+<div class="modal-backdrop" id="wifiModal" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal-head">
+      <div>
+        <div class="modal-title" id="modalTitle">连接 Wi-Fi</div>
+        <div class="modal-sub" id="modalMeta"></div>
+      </div>
+      <button type="button" class="icon-btn" id="modalClose" aria-label="关闭">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="field" id="modalPassField">
+        <label for="modalPass">Wi-Fi 密码</label>
+        <div class="pass-wrap">
+          <input type="password" id="modalPass" maxlength="63" placeholder="请输入该网络的密码" autocomplete="off">
+          <button type="button" class="eye" id="modalEye">显示</button>
+        </div>
+      </div>
+      <div class="modal-msg msg" id="modalMsg"></div>
+    </div>
+    <div class="modal-actions">
+      <button type="button" class="btn ghost" id="modalCancel">取消</button>
+      <button type="button" class="btn" id="modalConnect">连接</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  const $ = (sel, root) => (root || document).querySelector(sel);
+  const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
+
+  const MODE_LABEL = { off: '关闭', solid: '常亮', breath: '呼吸', rainbow: '彩虹' };
+  const RESET_LABEL = {
+    POWERON: '上电复位', SW: '软件复位', PANIC: '异常复位', INT_WDT: '中断看门狗',
+    TASK_WDT: '任务看门狗', WDT: '看门狗', DEEPSLEEP: '深睡唤醒', BROWNOUT: '欠压复位',
+    SDIO: 'SDIO', USB: 'USB', JTAG: 'JTAG', EFUSE: 'eFuse', PWR_GLITCH: '电源毛刺',
+    CPU_LOCKUP: 'CPU 死锁', UNKNOWN: '未知'
+  };
+  const AUTH_LABEL = ['开放', 'WEP', 'WPA', 'WPA2', 'WPA/WPA2', 'WPA2-企业', 'WPA3', 'WPA2/WPA3',
+                      'WAPI', 'WPA3-192', 'WPA3-扩展', 'WPA2/WPA3-192', 'OWE', 'WPA3/WPA2-192'];
+  const REASON_LABEL = {
+    2: '认证超时', 4: '关联超时', 15: '密码错误或握手超时', 201: '找不到该 Wi-Fi',
+    202: '认证失败（密码错误？）', 203: '关联失败', 204: '握手超时', 205: '连接失败'
+  };
+
+  let info = null;
+  let led = { mode: 'off', r: 0, g: 0, b: 0, brightness: 50, pin: 48 };
+  let ledPending = 0;
+  let ledInited = false;
+  let ledLocalUntil = 0;
+  let scanning = false;
+  let scanTimer = null;
+  let scanAwaiting = false;
+  let autoScanPending = true;
+  let modalAp = null;
+  let configuredSsid = '';
+  let ssidDirty = false;
+
+  // ---------- 亮色 / 暗色主题 ----------
+  const THEME_KEY = 'esp32s3-panel-theme';
+  function currentTheme() {
+    return document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+  }
+  function applyTheme(theme) {
+    const t = theme === 'light' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = t;
+    document.documentElement.style.colorScheme = t;
+    const label = $('#themeLabel');
+    const ico = $('#themeIco');
+    const btn = $('#themeToggle');
+    /* 按钮显示“点击后可切换到的主题” */
+    if (label) label.textContent = t === 'light' ? '暗色' : '亮色';
+    if (ico) ico.textContent = t === 'light' ? '🌙' : '☀';
+    if (btn) {
+      const tip = t === 'light' ? '当前亮色模式，点击切换到暗色' : '当前暗色模式，点击切换到亮色';
+      btn.title = tip;
+      btn.setAttribute('aria-label', tip);
+    }
+  }
+  function initTheme() {
+    let saved = null;
+    try { saved = localStorage.getItem(THEME_KEY); } catch (e) { saved = null; }
+    const prefersLight = !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
+    applyTheme((saved === 'light' || saved === 'dark') ? saved : (prefersLight ? 'light' : 'dark'));
+    /* 用户未手动选择时，跟随系统主题变化 */
+    if (window.matchMedia) {
+      const mq = window.matchMedia('(prefers-color-scheme: light)');
+      const onChange = (e) => {
+        let s = null;
+        try { s = localStorage.getItem(THEME_KEY); } catch (err) { s = null; }
+        if (s !== 'light' && s !== 'dark') applyTheme(e.matches ? 'light' : 'dark');
+      };
+      if (mq.addEventListener) mq.addEventListener('change', onChange);
+      else if (mq.addListener) mq.addListener(onChange);
+    }
+  }
+
+  // ---------- helpers ----------
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  function debounce(fn, ms) {
+    let t = null;
+    return function () {
+      const args = arguments;
+      clearTimeout(t);
+      t = setTimeout(() => fn.apply(null, args), ms);
+    };
+  }
+  function setMsgEl(el, text, cls) {
+    el.textContent = text || '';
+    el.className = 'msg' + (cls ? ' ' + cls : '');
+  }
+  function setMsg(sel, text, cls) {
+    setMsgEl($(sel), text, cls);
+  }
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+  function rgbToHex(r, g, b) {
+    return '#' + [r, g, b].map((v) => clamp(Math.round(v), 0, 255).toString(16).padStart(2, '0')).join('');
+  }
+  function hexToRgb(hex) {
+    const m = /^#?([0-9a-f]{6})$/i.exec(hex || '');
+    if (!m) return { r: 0, g: 0, b: 0 };
+    const n = parseInt(m[1], 16);
+    return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+  }
+  function fmtKB(bytes) { return (bytes / 1024).toFixed(0) + ' KB'; }
+  function fmtMB(bytes) { return (bytes / 1048576).toFixed(2) + ' MB'; }
+  function fmtUptime(ms) {
+    let s = Math.floor(ms / 1000);
+    const d = Math.floor(s / 86400); s %= 86400;
+    const h = Math.floor(s / 3600); s %= 3600;
+    const m = Math.floor(s / 60); s %= 60;
+    if (d > 0) return d + ' 天 ' + h + ' 小时 ' + m + ' 分';
+    if (h > 0) return h + ' 小时 ' + m + ' 分 ' + s + ' 秒';
+    if (m > 0) return m + ' 分 ' + s + ' 秒';
+    return s + ' 秒';
+  }
+  function authName(a) { return AUTH_LABEL[a] || (a === 0 ? '开放' : '加密'); }
+  function reasonName(r) {
+    if (r === 8) return '已主动断开';
+    return REASON_LABEL[r] || ('错误码 ' + r);
+  }
+
+  async function getJSON(url, opts) {
+    const res = await fetch(url, Object.assign({ cache: 'no-store' }, opts || {}));
+    let data = null;
+    try { data = await res.json(); } catch (e) { data = null; }
+    if (!res.ok) throw new Error((data && data.error) || ('HTTP ' + res.status));
+    return data;
+  }
+  function postJSON(url, body) {
+    return getJSON(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {})
+    });
+  }
+
+  // ---------- Wi-Fi panel ----------
+  function renderWifi(w) {
+    if (!w) return;
+    const pill = $('#netPill');
+    if (w.sta_connected) {
+      pill.textContent = 'Wi-Fi 已连接 · ' + w.ip;
+      pill.className = 'pill ok';
+    } else if (!w.has_creds) {
+      pill.textContent = 'AP 模式 · 192.168.4.1';
+      pill.className = 'pill warn';
+    } else {
+      pill.textContent = '路由器未连接 · 重试中';
+      pill.className = 'pill warn';
+    }
+
+    const st = $('#wifiState');
+    const stText = { connected: '已连接路由器', connecting: '正在连接…', disconnected: '未连接（自动重试中）', no_config: '未配置（仅 AP 模式）' };
+    st.textContent = stText[w.state] || w.state;
+    st.className = 'state-badge' + (w.sta_connected ? '' : ' warn');
+
+    /* 已配置的 Wi-Fi 名称：即使未连接也显示出来 */
+    const savedSsid = w.has_creds ? (w.ssid || '') : '';
+    configuredSsid = savedSsid;
+    $('#wifiSsidNow').textContent = savedSsid || '未配置';
+    $('#wifiSsidNow').title = savedSsid || '';
+    /* 输入框自动回填当前配置的 Wi-Fi 名称（用户手动改过就不覆盖） */
+    const ssidInput = $('#wifiSsid');
+    if (savedSsid && !ssidDirty && document.activeElement !== ssidInput) {
+      ssidInput.value = savedSsid;
+    }
+    updatePassPlaceholder();
+
+    $('#wifiIp').textContent = w.sta_connected ? w.ip : '—';
+    $('#wifiRssi').textContent = w.sta_connected ? (w.rssi + ' dBm') : '—';
+    let reason = '—';
+    if (!w.sta_connected && w.has_creds && w.disconnect_reason) {
+      reason = reasonName(w.disconnect_reason);
+    }
+    $('#wifiReason').textContent = reason;
+
+    if (w.ap_ssid) $('#apSsid').textContent = w.ap_ssid;
+    if (w.ap_pass) $('#apPass').textContent = w.ap_pass;
+    if (w.ap_ip) $('#apIp').textContent = 'http://' + w.ap_ip;
+  }
+
+  /* 密码框占位提示：SSID 与已保存的一致时，留空表示沿用已保存密码 */
+  function updatePassPlaceholder() {
+    const el = $('#wifiSsid');
+    const passEl = $('#wifiPass');
+    if (!el || !passEl) return;
+    const same = !!(configuredSsid && info && info.wifi && info.wifi.has_creds &&
+                    el.value.trim() === configuredSsid);
+    passEl.placeholder = same ? '已保存，留空则沿用已保存密码' : '8–63 个字符（开放网络留空）';
+  }
+
+  /* 提交配置并轮询连接结果；成功返回 true。
+   * pass === null 表示请求中省略 password 字段（沿用已保存密码）。 */
+  async function connectAndWait(ssid, pass, msgEl) {
+    setMsgEl(msgEl, '正在提交配置…', '');
+    const body = { ssid: ssid };
+    if (pass !== null && pass !== undefined) {
+      body.password = pass;
+    }
+    try {
+      await postJSON('/api/wifi', body);
+    } catch (e) {
+      setMsgEl(msgEl, '提交失败：' + e.message, 'bad');
+      return false;
+    }
+
+    setMsgEl(msgEl, '已提交，正在连接「' + ssid + '」…', '');
+    const t0 = Date.now();
+    let lastFailReason = 0;
+    while (Date.now() - t0 < 26000) {
+      await sleep(1200);
+      let data = null;
+      try {
+        data = await getJSON('/api/info');
+        info = data;
+        renderWifi(data.wifi);
+        renderBoard(data.board, data.uptime_ms);
+      } catch (e) {
+        continue; /* AP 信道切换或扫描期间可能短暂中断 */
+      }
+      const w = data.wifi;
+      if (w.sta_connected) {
+        setMsgEl(msgEl, '连接成功！IP ' + w.ip + '，可访问 http://' + w.ip + '，也可通过 http://192.168.4.1 访问', 'ok');
+        /* 同步顶部表单：显示当前配置的 Wi-Fi 名称 */
+        configuredSsid = w.ssid || ssid;
+        ssidDirty = false;
+        $('#wifiSsid').value = ssid;
+        $('#wifiPass').value = (pass === null || pass === undefined) ? '' : pass;
+        $('#wifiSsidNow').textContent = configuredSsid || ssid;
+        updatePassPlaceholder();
+        return true;
+      }
+      if (w.disconnect_reason && w.disconnect_reason !== 8) {
+        lastFailReason = w.disconnect_reason;
+        break;
+      }
+    }
+    if (lastFailReason) {
+      setMsgEl(msgEl, '连接失败：' + reasonName(lastFailReason) + '。请检查密码（仅支持 2.4GHz）后重试。', 'bad');
+    } else {
+      setMsgEl(msgEl, '连接超时，请检查信号强度；设备会继续在后台自动重试。', 'bad');
+    }
+    return false;
+  }
+
+  /* 顶部手动表单（用于隐藏网络等；已配置网络的名称会自动回填） */
+  async function submitTopForm() {
+    const ssid = $('#wifiSsid').value.trim();
+    const pass = $('#wifiPass').value;
+    if (!ssid) { setMsg('#wifiMsg', '请输入 Wi-Fi 名称', 'bad'); return; }
+    if (ssid.length > 32) { setMsg('#wifiMsg', 'Wi-Fi 名称过长（最多 32 字节）', 'bad'); return; }
+
+    /* 密码留空：若 SSID 与已保存配置一致 → 沿用已保存密码；否则按开放网络处理 */
+    const hasSaved = !!(info && info.wifi && info.wifi.has_creds && info.wifi.ssid === ssid);
+    let passToSend;
+    if (pass.length > 0) {
+      if (pass.length < 8 || pass.length > 63) {
+        setMsg('#wifiMsg', '密码需为 8–63 个字符（开放网络请留空）', 'bad');
+        return;
+      }
+      passToSend = pass;
+    } else {
+      passToSend = hasSaved ? null : '';
+    }
+
+    const btn = $('#wifiConnectBtn');
+    btn.disabled = true;
+    const ok = await connectAndWait(ssid, passToSend, $('#wifiMsg'));
+    btn.disabled = false;
+    return ok;
+  }
+
+  /* ---------- 连接弹窗：点击扫描结果直接配置 ---------- */
+  function openWifiModal(ap) {
+    if (!ap || !ap.ssid) return;
+    modalAp = ap;
+    const isOpen = (ap.auth === 0);
+    $('#modalTitle').textContent = ap.ssid;
+    $('#modalMeta').textContent = '信道 ' + ap.channel + ' · ' + authName(ap.auth) + ' · ' + ap.rssi + ' dBm · ' + ap.bssid;
+
+    $('#modalPassField').style.display = isOpen ? 'none' : '';
+    $('#modalPass').value = '';
+    $('#modalPass').type = 'password';
+    $('#modalEye').textContent = '显示';
+
+    const msg = $('#modalMsg');
+    if (isOpen) {
+      msg.textContent = '开放网络，无需密码，点击“连接”即可。';
+      msg.className = 'msg';
+    } else {
+      msg.textContent = '请输入该 Wi-Fi 的密码。';
+      msg.className = 'msg';
+    }
+    const btn = $('#modalConnect');
+    btn.disabled = false;
+    btn.textContent = '连接';
+    $('#wifiModal').hidden = false;
+    if (!isOpen) setTimeout(() => { try { $('#modalPass').focus(); } catch (e) {} }, 40);
+  }
+
+  function closeWifiModal() {
+    $('#wifiModal').hidden = true;
+    modalAp = null;
+  }
+
+  async function modalConnectClick() {
+    if (!modalAp) return;
+    const ap = modalAp;
+    const msg = $('#modalMsg');
+    const btn = $('#modalConnect');
+    let pass = '';
+    if (ap.auth !== 0) {
+      pass = $('#modalPass').value;
+      if (!pass) { setMsgEl(msg, '请输入密码', 'bad'); $('#modalPass').focus(); return; }
+      if (pass.length < 8) { setMsgEl(msg, 'WPA/WPA2/WPA3 密码至少 8 位，请检查', 'bad'); $('#modalPass').focus(); return; }
+      if (pass.length > 63) { setMsgEl(msg, '密码过长（最多 63 个字符）', 'bad'); return; }
+    }
+    btn.disabled = true;
+    btn.textContent = '连接中…';
+    const ok = await connectAndWait(ap.ssid, pass, msg);
+    if (!ok) {
+      btn.disabled = false;
+      btn.textContent = '重试连接';
+      return;
+    }
+    btn.disabled = false;
+    btn.textContent = '已连接';
+    /* 顶部表单已在 connectAndWait 中同步为当前配置的 Wi-Fi 名称 */
+  }
+
+  async function forgetWifi() {
+    if (!confirm('确定忘记已保存的 Wi-Fi 并断开与路由器的连接吗？')) return;
+    try {
+      await postJSON('/api/wifi/forget');
+      configuredSsid = '';
+      ssidDirty = false;
+      $('#wifiSsid').value = '';
+      $('#wifiPass').value = '';
+      $('#wifiSsidNow').textContent = '未配置';
+      updatePassPlaceholder();
+      setMsg('#wifiMsg', '已忘记已保存的 Wi-Fi', 'ok');
+    } catch (e) {
+      setMsg('#wifiMsg', '操作失败：' + e.message, 'bad');
+    }
+    refreshInfo();
+  }
+
+  // ---------- Scanner ----------
+  function updateScanUi() {
+    const btn = $('#scanBtn');
+    btn.disabled = scanning;
+    btn.textContent = scanning ? '扫描中…' : '开始扫描';
+    if (scanning) $('#scanStatus').textContent = '正在扫描 2.4GHz 频段…';
+  }
+
+  async function requestScan() {
+    if (scanning) return;
+    clearTimeout(scanTimer); scanTimer = null;
+    scanning = true;
+    updateScanUi();
+    const list = $('#scanList');
+    list.innerHTML = '';
+    const d = document.createElement('div');
+    d.className = 'empty';
+    d.textContent = '正在扫描，请稍候…';
+    list.appendChild(d);
+    try { await postJSON('/api/scan'); } catch (e) { /* 扫描时 STA 可能掉线，轮询会重试 */ }
+    scanTimer = setTimeout(pollScan, 600);
+  }
+
+  async function pollScan() {
+    clearTimeout(scanTimer); scanTimer = null;
+    if (scanAwaiting) return;
+    scanAwaiting = true;
+    let r = null;
+    try { r = await getJSON('/api/scan/results'); } catch (e) { r = null; }
+    scanAwaiting = false;
+
+    if (!r) { scanTimer = setTimeout(pollScan, 900); return; }
+    if (r.scanning) {
+      if (!scanning) { scanning = true; updateScanUi(); }
+      scanTimer = setTimeout(pollScan, 700);
+      return;
+    }
+    scanning = false;
+    updateScanUi();
+    if (r.done) {
+      if (r.error === 0) {
+        renderScanResults(r.results || []);
+      } else {
+        $('#scanStatus').textContent = '扫描失败（错误码 ' + r.error + '），请重试';
+        $('#scanList').innerHTML = '';
+      }
+    } else {
+      $('#scanStatus').textContent = '尚未扫描';
+    }
+  }
+
+  function barsEl(rssi) {
+    const level = rssi >= -50 ? 4 : rssi >= -65 ? 3 : rssi >= -78 ? 2 : 1;
+    const wrap = document.createElement('div');
+    wrap.className = 'bars';
+    wrap.dataset.level = String(level);
+    wrap.title = rssi + ' dBm';
+    for (let i = 0; i < 4; i++) wrap.appendChild(document.createElement('i'));
+    return wrap;
+  }
+
+  function renderScanResults(list) {
+    const box = $('#scanList');
+    box.innerHTML = '';
+    if (!list.length) {
+      const d = document.createElement('div');
+      d.className = 'empty';
+      d.textContent = '没有发现 2.4GHz 网络';
+      box.appendChild(d);
+      $('#scanStatus').textContent = '找到 0 个网络';
+      return;
+    }
+    list.sort((a, b) => b.rssi - a.rssi);
+    for (const ap of list) {
+      const clickable = !!ap.ssid;
+      const row = document.createElement('div');
+      row.className = 'ap' + (clickable ? '' : ' disabled');
+      row.appendChild(barsEl(ap.rssi));
+
+      const main = document.createElement('div');
+      main.className = 'ap-main';
+      const ssid = document.createElement('div');
+      ssid.className = 'ap-ssid';
+      ssid.textContent = ap.ssid || '(隐藏网络，请手动输入名称)';
+      ssid.title = ssid.textContent;
+      const meta = document.createElement('div');
+      meta.className = 'ap-meta';
+      meta.textContent = '信道 ' + ap.channel + ' · ' + (ap.auth === 0 ? '开放' : '加密 ' + authName(ap.auth)) + ' · ' + ap.bssid;
+      main.appendChild(ssid);
+      main.appendChild(meta);
+      row.appendChild(main);
+
+      const rssi = document.createElement('div');
+      rssi.className = 'ap-rssi';
+      rssi.textContent = ap.rssi;
+      const unit = document.createElement('small');
+      unit.textContent = ' dBm';
+      rssi.appendChild(unit);
+      row.appendChild(rssi);
+
+      if (clickable) {
+        row.tabIndex = 0;
+        row.setAttribute('role', 'button');
+        row.title = '点击连接 ' + ap.ssid;
+        row.addEventListener('click', (e) => {
+          if (e.target.closest('button')) return;
+          openWifiModal(ap);
+        });
+        row.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openWifiModal(ap); }
+        });
+      }
+
+      const use = document.createElement('button');
+      use.type = 'button';
+      use.className = 'btn small';
+      use.textContent = ap.auth === 0 ? '连接' : '输入密码';
+      use.disabled = !clickable;
+      use.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openWifiModal(ap);
+      });
+      row.appendChild(use);
+
+      box.appendChild(row);
+    }
+    $('#scanStatus').textContent = '找到 ' + list.length + ' 个网络（已按信号排序）· 点击任意网络直接连接';
+  }
+
+  // ---------- LED ----------
+  function updateLedStatus() {
+    const mode = MODE_LABEL[led.mode] || led.mode;
+    const hex = rgbToHex(led.r, led.g, led.b).toUpperCase();
+    let extra = '';
+    if (led.mode === 'rainbow') extra = ' · 颜色循环';
+    $('#ledStatus').textContent = '当前：' + mode + extra + ' · 颜色 ' + (led.mode === 'rainbow' ? '自动' : hex) +
+      ' · 亮度 ' + led.brightness + '% · GPIO' + led.pin;
+  }
+
+  function applyLed(l, updateControls) {
+    if (!l) return;
+    led = Object.assign({}, led, l);
+    $$('#ledModes button').forEach((b) => b.classList.toggle('active', b.dataset.mode === led.mode));
+    if (updateControls) {
+      const hex = rgbToHex(led.r, led.g, led.b);
+      if ($('#ledColor').value.toLowerCase() !== hex) $('#ledColor').value = hex;
+      $('#ledBrightness').value = led.brightness;
+      $('#ledBrightnessVal').textContent = led.brightness + '%';
+      const sel = $('#ledPin');
+      if (!Array.from(sel.options).some((o) => Number(o.value) === led.pin)) {
+        const o = document.createElement('option');
+        o.value = String(led.pin);
+        o.textContent = 'GPIO' + led.pin;
+        sel.appendChild(o);
+      }
+      sel.value = String(led.pin);
+    }
+    updateLedStatus();
+  }
+
+  async function sendLed(patch) {
+    ledLocalUntil = Date.now() + 900;
+    ledPending++;
+    try {
+      const res = await postJSON('/api/led', patch);
+      applyLed(res.led, true);
+      setMsg('#ledMsg', '', '');
+      if (info) info.led = res.led;
+    } catch (e) {
+      setMsg('#ledMsg', '设置失败：' + e.message, 'bad');
+    } finally {
+      ledPending--;
+    }
+  }
+  const sendLedDebounced = debounce((patch) => sendLed(patch), 160);
+
+  // ---------- Board info ----------
+  function renderBoard(b, uptimeMs) {
+    if (!b) return;
+    $('#bChip').textContent = b.chip_model + ' ' + b.chip_revision;
+    $('#bChipSub').textContent = 'QFN 封装 · ' + b.cores + ' 核 · MAC ' + b.mac.slice(-8);
+    $('#bCpu').textContent = b.cpu_freq_mhz + ' MHz';
+    $('#bCpuSub').textContent = 'Xtensa LX7 双核';
+    $('#bFlash').textContent = b.flash_mb + ' MB';
+    $('#bPsram').textContent = b.psram_mb + ' MB';
+    $('#bPsramSub').textContent = '空闲 ' + fmtMB(b.heap_psram_free) + ' / ' + fmtMB(b.heap_psram_total);
+    $('#bRam').textContent = fmtKB(b.heap_internal_free) + ' 可用';
+    $('#bRamSub').textContent = '总量 ' + fmtKB(b.heap_internal_total) + ' · 最大连续块 ' + fmtKB(b.heap_internal_largest);
+    $('#bHeap').textContent = fmtKB(b.heap_free_total);
+    const tempEl = $('#bTemp');
+    tempEl.textContent = b.temp_ok ? (b.temp_c.toFixed(1) + ' °C') : '不可用';
+    tempEl.className = 'v' + (b.temp_ok ? ' ok' : '');
+    $('#bMac').textContent = b.mac;
+    $('#bIdf').textContent = 'IDF ' + b.idf_version;
+    $('#bIdfSub').textContent = '固件 v' + b.app_version + ' · ' + b.build_date;
+    $('#bUptime').textContent = fmtUptime(uptimeMs);
+    $('#bUptimeSub').textContent = '本次启动 · ' + (RESET_LABEL[b.reset_reason] || b.reset_reason);
+  }
+
+  async function runSelftest() {
+    const btn = $('#selftestBtn');
+    const out = $('#selftestOut');
+    btn.disabled = true;
+    out.innerHTML = '';
+    const wait = document.createElement('div');
+    wait.className = 'tile';
+    wait.innerHTML = '<div class="t">内存自检</div><div class="m">正在测试…</div><div class="s">PSRAM 与内部 RAM 填充 / 拷贝带宽</div>';
+    out.appendChild(wait);
+    try {
+      const r = await getJSON('/api/selftest');
+      renderSelftest(r);
+    } catch (e) {
+      out.innerHTML = '';
+      const t = document.createElement('div');
+      t.className = 'tile';
+      t.innerHTML = '<div class="t">内存自检</div><div class="m bad">失败</div>';
+      const s = document.createElement('div');
+      s.className = 's';
+      s.textContent = e.message;
+      t.appendChild(s);
+      out.appendChild(t);
+    }
+    btn.disabled = false;
+  }
+
+  function renderSelftest(r) {
+    const out = $('#selftestOut');
+    out.innerHTML = '';
+    const addTile = (title, mainText, subText, mainCls) => {
+      const t = document.createElement('div');
+      t.className = 'tile';
+      const a = document.createElement('div'); a.className = 't'; a.textContent = title;
+      const m = document.createElement('div'); m.className = 'm' + (mainCls ? ' ' + mainCls : ''); m.textContent = mainText;
+      const s = document.createElement('div'); s.className = 's'; s.textContent = subText;
+      t.appendChild(a); t.appendChild(m); t.appendChild(s);
+      out.appendChild(t);
+    };
+
+    const p = r.psram || {};
+    if (p.ok) {
+      addTile('PSRAM 带宽测试',
+        '写入 ' + p.fill_mbps.toFixed(1) + ' MB/s · 拷贝 ' + p.copy_mbps.toFixed(1) + ' MB/s',
+        p.block_kb + ' KB 缓冲区 · 数据校验' + (p.verified ? '通过' : '失败'),
+        p.verified ? 'ok' : 'bad');
+    } else {
+      addTile('PSRAM 带宽测试', '失败', '未检测到可用 PSRAM 或分配失败', 'bad');
+    }
+
+    const i = r.internal || {};
+    if (i.ok) {
+      addTile('内部 RAM 带宽测试',
+        '写入 ' + i.fill_mbps.toFixed(1) + ' MB/s · 拷贝 ' + i.copy_mbps.toFixed(1) + ' MB/s',
+        i.block_kb + ' KB 缓冲区 · 数据校验' + (i.verified ? '通过' : '失败'),
+        i.verified ? 'ok' : 'bad');
+    } else {
+      addTile('内部 RAM 带宽测试', '失败', '内存分配失败', 'bad');
+    }
+
+    addTile('温度与容量',
+      r.temp_ok ? (r.temp_c.toFixed(1) + ' °C') : '温度不可用',
+      'Flash ' + r.flash_mb + ' MB · PSRAM ' + r.psram_mb + ' MB · 空闲堆 ' + fmtKB(r.free_heap));
+  }
+
+  async function rebootDevice() {
+    if (!confirm('确定重启设备吗？重启期间网页会短暂断开。')) return;
+    try { await postJSON('/api/reboot'); } catch (e) { /* 连接会被重启断开 */ }
+    const pill = $('#netPill');
+    pill.textContent = '设备正在重启…';
+    pill.className = 'pill warn';
+    setTimeout(() => location.reload(), 4500);
+  }
+
+  // ---------- periodic refresh ----------
+  async function refreshInfo() {
+    let data;
+    try {
+      data = await getJSON('/api/info');
+    } catch (e) {
+      const pill = $('#netPill');
+      pill.textContent = '连接中断，重试中…';
+      pill.className = 'pill bad';
+      return;
+    }
+    info = data;
+    renderWifi(data.wifi);
+    renderBoard(data.board, data.uptime_ms);
+    if (!ledInited || (Date.now() > ledLocalUntil && ledPending === 0)) {
+      applyLed(data.led, !ledInited);
+      ledInited = true;
+    }
+    const now = new Date();
+    $('#updated').textContent = '更新于 ' + now.toLocaleTimeString('zh-CN', { hour12: false });
+    $('#boardUpdated').textContent = '最后刷新 ' + now.toLocaleTimeString('zh-CN', { hour12: false });
+    if (data.scan && data.scan.scanning && !scanning && !scanTimer && !scanAwaiting) {
+      scanning = true;
+      updateScanUi();
+      pollScan();
+    }
+    /* 首次打开页面且没有扫描结果时，自动扫描一次热点 */
+    if (autoScanPending) {
+      autoScanPending = false;
+      if (data.scan && !data.scan.scanning && !data.scan.has_results && !scanning) {
+        setTimeout(() => { if (!scanning) requestScan(); }, 500);
+      }
+    }
+  }
+
+  // ---------- events ----------
+  $('#themeToggle').addEventListener('click', () => {
+    const next = currentTheme() === 'dark' ? 'light' : 'dark';
+    try { localStorage.setItem(THEME_KEY, next); } catch (e) { /* ignore */ }
+    applyTheme(next);
+  });
+  $('#wifiForm').addEventListener('submit', (e) => { e.preventDefault(); submitTopForm(); });
+  $('#wifiSsid').addEventListener('input', () => { ssidDirty = true; updatePassPlaceholder(); });
+  $('#wifiForgetBtn').addEventListener('click', forgetWifi);
+  $('#scanBtn').addEventListener('click', requestScan);
+  $('#selftestBtn').addEventListener('click', runSelftest);
+  $('#rebootBtn').addEventListener('click', rebootDevice);
+
+  /* 连接弹窗事件 */
+  $('#modalClose').addEventListener('click', closeWifiModal);
+  $('#modalCancel').addEventListener('click', closeWifiModal);
+  $('#modalConnect').addEventListener('click', modalConnectClick);
+  $('#modalEye').addEventListener('click', () => {
+    const inp = $('#modalPass');
+    const show = inp.type === 'password';
+    inp.type = show ? 'text' : 'password';
+    $('#modalEye').textContent = show ? '隐藏' : '显示';
+    inp.focus();
+  });
+  $('#modalPass').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); modalConnectClick(); }
+  });
+  $('#wifiModal').addEventListener('click', (e) => {
+    if (e.target === $('#wifiModal')) closeWifiModal();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !$('#wifiModal').hidden) closeWifiModal();
+  });
+
+  $('#ledModes').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-mode]');
+    if (!btn || btn.dataset.mode === led.mode) return;
+    ledLocalUntil = Date.now() + 900;
+    led.mode = btn.dataset.mode;
+    applyLed({ mode: led.mode }, false);
+    sendLed({ mode: btn.dataset.mode });
+  });
+
+  $('#presets').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-color]');
+    if (!btn) return;
+    const c = hexToRgb(btn.dataset.color);
+    const patch = { r: c.r, g: c.g, b: c.b };
+    if (led.mode === 'off' || led.mode === 'rainbow') patch.mode = 'solid';
+    applyLed(Object.assign({}, patch), true);
+    sendLed(patch);
+  });
+
+  $('#ledColor').addEventListener('input', (e) => {
+    const c = hexToRgb(e.target.value);
+    const patch = { r: c.r, g: c.g, b: c.b };
+    if (led.mode === 'off' || led.mode === 'rainbow') patch.mode = 'solid';
+    applyLed(Object.assign({}, patch), false);
+    sendLedDebounced(patch);
+  });
+
+  $('#ledBrightness').addEventListener('input', (e) => {
+    const v = clamp(parseInt(e.target.value, 10) || 0, 0, 100);
+    led.brightness = v;
+    $('#ledBrightnessVal').textContent = v + '%';
+    updateLedStatus();
+    ledLocalUntil = Date.now() + 900;
+    sendLedDebounced({ brightness: v });
+  });
+
+  $('#ledPin').addEventListener('change', (e) => {
+    const pin = parseInt(e.target.value, 10);
+    led.pin = pin;
+    updateLedStatus();
+    sendLed({ pin: pin });
+  });
+
+  // ---------- boot ----------
+  initTheme();
+  refreshInfo();
+  setInterval(refreshInfo, 3000);
+  pollScan();
+})();
+</script>
+</body>
+</html>

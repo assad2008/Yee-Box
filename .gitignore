@@ -1,0 +1,27 @@
+# ---------- ESP-IDF 构建产物 ----------
+/build/
+sdkconfig
+sdkconfig.old
+managed_components/
+dependencies.lock
+*.bin
+*.elf
+*.map
+
+# ---------- 编辑器 / IDE ----------
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ---------- 操作系统 ----------
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# ---------- 日志 / 临时文件 ----------
+*.log
+.cache/
+compile_commands.json
+.clangd
