@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -218,6 +219,78 @@ func TestDomainAuthRuleSyncAndHTTPProxy(t *testing.T) {
 	env.app.BusinessHandler().ServeHTTP(recForbidden, rBad)
 	if recForbidden.Code != http.StatusForbidden {
 		t.Fatalf("non-loopback status=%d", recForbidden.Code)
+	}
+	dev.close()
+}
+
+func TestDomainHTTPProxyReusesTunnelConnection(t *testing.T) {
+	env := newTestEnv(t, domainSpec(), nil)
+	dev := env.newMockDevice()
+	authDomain(t, dev, "a2b3c4d5e6f7g2h3", env.token, protocol.Capacity{MaxRules: 16, MaxSessions: 4, MaxPending: 2})
+	res := dev.mustRuleSync(1, []protocol.Rule{{
+		ID: "reuse", Gen: 1, ServiceType: "http", Subdomain: "reuse",
+		MaxSessions: 1, IdleTimeoutSec: 30,
+	}})
+	if res.Results[0].Code != "OK" || res.Results[0].PublicHost == nil ||
+		*res.Results[0].PublicHost != "reuse.link.pubapp.dev" {
+		t.Fatalf("rule sync: %+v", res.Results)
+	}
+
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "ok:"+r.URL.Path)
+	}))
+	defer target.Close()
+	targetAddr := strings.TrimPrefix(target.URL, "http://")
+
+	doRequest := func(path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "https://reuse.link.pubapp.dev"+path, nil)
+		req.Host = "reuse.link.pubapp.dev"
+		req.RemoteAddr = "127.0.0.1:40000"
+		done := make(chan struct{})
+		go func() {
+			env.app.BusinessHandler().ServeHTTP(rec, req)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("business request %s timed out", path)
+		}
+		return rec
+	}
+
+	// First request opens one tunnel session.
+	first := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "https://reuse.link.pubapp.dev/first", nil)
+		req.Host = "reuse.link.pubapp.dev"
+		req.RemoteAddr = "127.0.0.1:40000"
+		env.app.BusinessHandler().ServeHTTP(rec, req)
+		first <- rec
+	}()
+	open := readOpen(t, dev, 3*time.Second)
+	done, _ := startEchoSessionForOpen(t, env, open, targetAddr)
+	select {
+	case rec := <-first:
+		if rec.Code != http.StatusOK || rec.Body.String() != "ok:/first" {
+			t.Fatalf("first response %d %q", rec.Code, rec.Body.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("first request timed out")
+	}
+	_ = done
+
+	// The second request must reuse the pooled tunnel session and target
+	// connection instead of opening a new session (only one OPEN may arrive).
+	rec2 := doRequest("/second")
+	if rec2.Code != http.StatusOK || rec2.Body.String() != "ok:/second" {
+		t.Fatalf("second response %d %q", rec2.Code, rec2.Body.String())
+	}
+	if msg, err := dev.nextEvent(250 * time.Millisecond); !errors.Is(err, errMockTimeout) {
+		t.Fatalf("expected no second OPEN, got msg=%#v err=%v", msg, err)
 	}
 	dev.close()
 }

@@ -196,15 +196,26 @@ type domainRoute struct {
 	Control     *device.Control
 	Rule        *session.Rule
 	Paused      bool
+
+	httpProxy *domainHTTPProxy
 }
 
 func (a *App) addDomainRoute(host string, r *domainRoute) {
 	if host == "" || r == nil {
 		return
 	}
+	if r.ServiceType != "tcp" && r.httpProxy == nil {
+		r.httpProxy = newDomainHTTPProxy(a, r)
+	}
+	key := strings.ToLower(host)
+	var replaced *domainRoute
 	a.routeMu.Lock()
-	a.routes[strings.ToLower(host)] = r
+	replaced = a.routes[key]
+	a.routes[key] = r
 	a.routeMu.Unlock()
+	if replaced != nil && replaced != r && replaced.httpProxy != nil {
+		replaced.httpProxy.CloseIdle()
+	}
 }
 
 // removeDomainRoute removes only the route owned by the given control/rule/gen
@@ -212,35 +223,55 @@ func (a *App) addDomainRoute(host string, r *domainRoute) {
 // generation can never detach a newer route.
 func (a *App) removeDomainRoute(host, controlID, ruleID string, gen uint32, instance uint64) {
 	host = strings.ToLower(host)
+	var removed *domainRoute
 	a.routeMu.Lock()
-	defer a.routeMu.Unlock()
 	cur := a.routes[host]
-	if cur == nil {
-		return
+	if cur != nil &&
+		(controlID == "" || cur.ControlID == controlID) &&
+		(ruleID == "" || cur.RuleID == ruleID) &&
+		(gen == 0 || cur.Gen == gen) &&
+		(instance == 0 || cur.Instance == instance) {
+		removed = cur
+		delete(a.routes, host)
 	}
-	if controlID != "" && cur.ControlID != controlID {
-		return
+	a.routeMu.Unlock()
+	if removed != nil && removed.httpProxy != nil {
+		removed.httpProxy.CloseIdle()
 	}
-	if ruleID != "" && cur.RuleID != ruleID {
-		return
-	}
-	if gen != 0 && cur.Gen != gen {
-		return
-	}
-	if instance != 0 && cur.Instance != instance {
-		return
-	}
-	delete(a.routes, host)
 }
 
 func (a *App) removeRoutesByControl(controlID string) {
+	var removed []*domainRoute
 	a.routeMu.Lock()
 	for host, r := range a.routes {
 		if r.ControlID == controlID {
+			removed = append(removed, r)
 			delete(a.routes, host)
 		}
 	}
 	a.routeMu.Unlock()
+	for _, r := range removed {
+		if r.httpProxy != nil {
+			r.httpProxy.CloseIdle()
+		}
+	}
+}
+
+// closeDomainProxyIdleConnections releases idle pooled HTTP origin connections
+// (and therefore their tunnel sessions) during graceful shutdown without
+// interrupting in-flight requests.
+func (a *App) closeDomainProxyIdleConnections() {
+	a.routeMu.RLock()
+	routes := make([]*domainRoute, 0, len(a.routes))
+	for _, r := range a.routes {
+		routes = append(routes, r)
+	}
+	a.routeMu.RUnlock()
+	for _, r := range routes {
+		if r.httpProxy != nil {
+			r.httpProxy.CloseIdle()
+		}
+	}
 }
 
 func (a *App) lookupDomainRoute(host string) *domainRoute {

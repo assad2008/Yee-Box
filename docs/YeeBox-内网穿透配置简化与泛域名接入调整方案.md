@@ -192,11 +192,11 @@ server {
 
 #### HTTP 回源
 
-Go 使用 [httputil.ReverseProxy](https://pkg.go.dev/net/http/httputil#ReverseProxy)，通过自定义 [Transport.DialContext](https://pkg.go.dev/net/http#Transport) 获取指定规则的隧道流，不按请求中的地址直接拨号。保留请求方法、路径、查询、正文和业务 WebSocket 升级，向后端传递公网 Host 和原始 HTTPS 协议。初版关闭跨请求的上游连接复用，避免跨设备、跨代次串用连接。处理指向当前后端的跳转和 Cookie 域，将业务 Cookie 限定在当前主机。
+Go 使用 [httputil.ReverseProxy](https://pkg.go.dev/net/http/httputil#ReverseProxy)，通过自定义 [Transport.DialContext](https://pkg.go.dev/net/http#Transport) 获取指定规则的隧道流，不按请求中的地址直接拨号。保留请求方法、路径、查询、正文和业务 WebSocket 升级，向后端传递公网 Host 和原始 HTTPS 协议。HTTP/HTTPS 回源按 `controlId + ruleId + gen + instance` 独立维护 keep-alive 连接池，池大小遵循规则并发上限，空闲时间略短于规则空闲超时；路由替换、撤销或关闭时立即关闭空闲连接，避免跨设备、跨代次串用连接。处理指向当前后端的跳转和 Cookie 域，将业务 Cookie 限定在当前主机。Nginx 到 Go 业务入口也使用 HTTP/1.1 keepalive；固件启用 TLS session ticket 以缩短新建数据连接的握手。
 
 #### HTTPS 回源
 
-公网 TLS 在 Nginx 结束，Go 在隧道流上与内网目标再建一层 TLS。按规则的 `tlsName` 校验证书链和名称，DNS 名同时用于 SNI。使用 IP 时证书应覆盖该 IP，或在规则高级选项指定证书对应名称。私有 CA 在节点配置信任，校验失败返回 502，禁止静默跳过校验或降级为明文。界面将「HTTPS 透传」改为「HTTPS 回源」。公网入口可以读取 HTTP 内容，内网证书名也会传给节点。[Go TLS 服务端名称校验说明](https://pkg.go.dev/crypto/tls#Config)
+公网 TLS 在 Nginx 结束，Go 在隧道流上与内网目标再建一层 TLS。按规则的 `tlsName` 校验证书链和名称，DNS 名同时用于 SNI。使用 IP 时证书应覆盖该 IP，或在规则高级选项指定证书对应名称。私有 CA 在节点配置信任，校验失败返回 502，禁止静默跳过校验或降级为明文。界面将「HTTPS 透传」改为「HTTPS 回源」。公网入口可以读取 HTTP 内容，内网证书名也会传给节点。仅内网服务只提供 HTTPS 时选择该模式；内网服务支持明文 HTTP 时优先选择「HTTP 回源」避免二次 TLS，暴露本机管理后台时直接填 `127.0.0.1:8080`（HTTP）使用设备本地管理入口。[Go TLS 服务端名称校验说明](https://pkg.go.dev/crypto/tls#Config)
 
 #### 通用 TCP 转接
 

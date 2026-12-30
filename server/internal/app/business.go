@@ -363,14 +363,66 @@ func rewriteLocation(loc, publicHost, internalHost string) string {
 	return u.String()
 }
 
-func (a *App) proxyDomainHTTP(w http.ResponseWriter, r *http.Request, route *domainRoute) {
-	remote := visitorAddr(r, route)
-	rt := http.RoundTripper(&http.Transport{
+type domainVisitorCtxKey struct{}
+
+func withDomainVisitor(ctx context.Context, remote netip.AddrPort) context.Context {
+	return context.WithValue(ctx, domainVisitorCtxKey{}, remote)
+}
+
+func domainVisitorFromContext(ctx context.Context) netip.AddrPort {
+	if v, ok := ctx.Value(domainVisitorCtxKey{}).(netip.AddrPort); ok && v.IsValid() {
+		return v
+	}
+	return netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 1)
+}
+
+// domainHTTPProxy owns the pooled origin transport for one route instance.
+// Pooling is strictly per control/rule/generation instance and idle
+// connections are closed as soon as the route is replaced or removed, so a
+// connection can never be shared across devices or generations. Per-request
+// visitor headers are still rebuilt from the incoming request context.
+type domainHTTPProxy struct {
+	proxy     *httputil.ReverseProxy
+	transport *http.Transport
+}
+
+func (p *domainHTTPProxy) CloseIdle() {
+	if p != nil && p.transport != nil {
+		p.transport.CloseIdleConnections()
+	}
+}
+
+func newDomainHTTPProxy(a *App, route *domainRoute) *domainHTTPProxy {
+	maxConns := 1
+	idleTimeout := 45 * time.Second
+	if route != nil && route.Rule != nil {
+		if n := route.Rule.MaxSessions(); n > 0 {
+			maxConns = n
+		}
+		if d := route.Rule.IdleTimeout(); d > 0 {
+			// Expire pooled connections slightly before the relay idle timer
+			// so a new request never picks a tunnel session already closing.
+			if d > 5*time.Second {
+				idleTimeout = d - 5*time.Second
+			} else {
+				idleTimeout = d / 2
+			}
+		}
+	}
+	if idleTimeout < time.Second {
+		idleTimeout = time.Second
+	}
+	tr := &http.Transport{
 		Proxy:               nil,
-		DisableKeepAlives:   true,
+		DisableKeepAlives:   false,
 		ForceAttemptHTTP2:   false,
+		MaxIdleConns:        maxConns,
+		MaxIdleConnsPerHost: maxConns,
+		MaxConnsPerHost:     maxConns,
+		IdleConnTimeout:     idleTimeout,
 		TLSHandshakeTimeout: 10 * time.Second,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			remote := domainVisitorFromContext(ctx)
 			conn, err := a.openDomainStream(ctx, route, remote)
 			if err != nil {
 				return nil, err
@@ -393,9 +445,10 @@ func (a *App) proxyDomainHTTP(w http.ResponseWriter, r *http.Request, route *dom
 			}
 			return conn, nil
 		},
-	})
+	}
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
+			remote := domainVisitorFromContext(pr.In.Context())
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = route.Host
 			pr.Out.Host = route.Host
@@ -404,7 +457,7 @@ func (a *App) proxyDomainHTTP(w http.ResponseWriter, r *http.Request, route *dom
 			pr.Out.Header.Set("X-Forwarded-For", remote.Addr().String())
 			pr.Out.Header.Set("X-Real-IP", remote.Addr().String())
 		},
-		Transport:     rt,
+		Transport:     tr,
 		FlushInterval: -1,
 		ModifyResponse: func(resp *http.Response) error {
 			if loc := resp.Header.Get("Location"); loc != "" {
@@ -442,7 +495,18 @@ func (a *App) proxyDomainHTTP(w http.ResponseWriter, r *http.Request, route *dom
 			writeShortError(w, http.StatusBadGateway, "upstream failed")
 		},
 	}
-	rp.ServeHTTP(w, r)
+	return &domainHTTPProxy{proxy: rp, transport: tr}
+}
+
+func (a *App) proxyDomainHTTP(w http.ResponseWriter, r *http.Request, route *domainRoute) {
+	remote := visitorAddr(r, route)
+	p := route.httpProxy
+	if p == nil {
+		// Defensive fallback for routes not created through addDomainRoute.
+		p = newDomainHTTPProxy(a, route)
+		defer p.CloseIdle()
+	}
+	p.proxy.ServeHTTP(w, r.WithContext(withDomainVisitor(r.Context(), remote)))
 }
 
 // --- minimal RFC 6455 server for /_yb/tcp ------------------------------------

@@ -664,6 +664,14 @@ function ruleForm(rule, isNew, maxSessionsLimit) {
   const tlsRow = h('div', null, h('label', null, '证书校验名（HTTPS 回源）'), tlsNameIn);
   function syncTlsRow() { tlsRow.classList.toggle('hide', typeSel.value !== 'https'); }
   typeSel.addEventListener('change', syncTlsRow); syncTlsRow();
+  const selfMgmtBtn = h('button', { type: 'button', class: 'sm', onClick: () => {
+    typeSel.value = 'http';
+    targetHostIn.value = '127.0.0.1';
+    targetPortIn.value = '8080';
+    if (!idleIn.value || idleIn.value === '300') idleIn.value = '60';
+    lastType = 'http';
+    syncTlsRow();
+  } }, '填入本机管理后台（HTTP 8080）');
   const content = h('div', null,
     h('div', { class: 'form-grid' },
       h('div', { class: 'form-section' }, '基本信息'),
@@ -674,6 +682,10 @@ function ruleForm(rule, isNew, maxSessionsLimit) {
       h('div', { class: 'form-section' }, '内网目标与访问地址'),
       h('div', null, h('label', null, '内网目标主机'), targetHostIn),
       h('div', null, h('label', null, '内网目标端口'), targetPortIn),
+      h('div', { class: 'full' },
+        h('div', { class: 'row', style: 'gap:6px; align-items:center; flex-wrap:wrap' },
+          selfMgmtBtn,
+          h('span', { class: 'small muted' }, '内网服务支持明文 HTTP 时优先选择 HTTP 回源，避免二次 TLS；本机管理后台使用 127.0.0.1:8080'))),
       h('div', { class: 'full' },
         h('label', null, '子域名前缀'),
         h('div', { class: 'row', style: 'gap:6px; align-items:center' },
@@ -688,7 +700,7 @@ function ruleForm(rule, isNew, maxSessionsLimit) {
         h('div', null, h('label', null, '连接超时 (ms)'), connectIn),
         h('div', null, h('label', null, '空闲超时 (秒)'), idleIn),
         h('div', null, h('label', null, '限速 (kbps，0=不限)'), bwIn))),
-    h('div', { class: 'small muted', style: 'margin-top:10px' }, 'HTTP 回源由节点读取内容；HTTPS 回源由节点通过隧道校验内网证书链与名称；三种类型对外都使用同一 HTTPS 地址与 443 端口。启用规则即取消来源 IP/CIDR 限制（旧版本迁移规则的“原来源限制将取消”），请确认内网目标自身有登录与权限控制。'),
+    h('div', { class: 'small muted', style: 'margin-top:10px' }, 'HTTP 回源由节点读取内容；HTTPS 回源由节点通过隧道校验内网证书链与名称；三种类型对外都使用同一 HTTPS 地址与 443 端口。内网服务提供明文 HTTP 时优先选 HTTP 回源，避免不必要的二次 TLS。启用规则即取消来源 IP/CIDR 限制（旧版本迁移规则的“原来源限制将取消”），请确认内网目标自身有登录与权限控制。'),
     errBox);
   function collect() {
     const body = {

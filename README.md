@@ -125,7 +125,7 @@ $env:IDF_PATH="D:\Espressif\frameworks\esp-idf-v5.5.4"
 - 协议 YB/1：12 字节大端头（magic `0x5942`、version 1、type、requestId、length），JSON 1..8192 字节、DATA 1..4096、FIN 0；首帧与 OPEN/READY/ERROR/RST 等小消息限 1024 字节；严格单对象 JSON（拒绝重复键/未知字段/尾随数据）。共享测试向量位于 `tests/protocol/vectors.json`。
 - 设备控制状态：`disabled → wait_network → wait_time → dialing → authenticating → syncing → online`，需复核时 `wait_review`；心跳 15s、suspect 30s、dead 45s；失败退避 1/2/4/8/16/32/60 秒 ±20%，60 秒在线清零；`DEVICE_BUSY` 5 秒加抖动重试至 60 秒；证书/时间错误 5 分钟重试；`AUTH_FAILED`/协议不兼容停止自动重试。
 - 规则同步：单未确认快照，5 秒同请求体重发一次，10 秒超时重连；新/变更/重试规则使用当前 `rev` 为 `gen`，未变规则保持 `gen`；`RULE_DOWN` 冻结该项并等待显式重试。
-- 数据面：每会话独立数据 TLS + BIND/READY，原生帧转发、半关闭 FIN、异常 RST、规则空闲超时、数据 TLS 5 秒预算、OPEN→READY 16 秒与节点硬上限 20 秒；S3 最多 2 个并行连接握手、经典 ESP32 1 个；每方向 8 KiB(S3)/4 KiB(经典) 环形缓冲；主动数据 TLS 与目标 TCP 开启 keepalive（60/15/3）与 `TCP_NODELAY`。
+- 数据面：每会话独立数据 TLS + BIND/READY，原生帧转发、半关闭 FIN、异常 RST、规则空闲超时、数据 TLS 5 秒预算、OPEN→READY 16 秒与节点硬上限 20 秒；S3 最多 2 个并行连接握手、经典 ESP32 1 个；每方向 8 KiB(S3)/4 KiB(经典) 环形缓冲；主动数据 TLS 与目标 TCP 开启 keepalive（60/15/3）与 `TCP_NODELAY`。固件启用 ESP-TLS 客户端 session ticket（`CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS`），控制与数据连接按节点地址缓存同一条 TLS 会话票据，重连与新建数据连接优先走会话恢复握手（仍校验证书，失败不会降级）；HTTP 回源由 Go 按规则代次复用已建立的隧道/上游连接（keep-alive 池随路由撤销立即关闭空闲连接），Nginx→Go 业务入口同样启用 keepalive；本机管理页另有仅回环/本机 STA 可达的明文 HTTP 8080 入口，暴露自身管理页时选 HTTP 回源 `127.0.0.1:8080` 可避免二次 TLS。
 - Go 节点（`server/`，管理端使用纯 Go SQLite 驱动，见 [初始化与备份](docs/YeeBox-Go管理端二次修改意见与SQLite实施方案.md)）：
 
 ```bash

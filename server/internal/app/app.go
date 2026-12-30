@@ -351,8 +351,10 @@ func (a *App) shutdown() {
 	a.reloadMu.Lock()
 	a.reloadMu.Unlock()
 
-	// 0. Stop accepting new business HTTP/TCP-proxy requests.
+	// 0. Stop accepting new business HTTP/TCP-proxy requests and release pooled
+	// idle tunnel sessions held by HTTP keep-alive connections.
 	a.stopBusiness()
+	a.closeDomainProxyIdleConnections()
 	// 1. Stop accepting new TLS connections (controls and data BIND stay alive).
 	a.devices.StopAccepting()
 	// 2. Close all business listeners and cancel queued / pending / binding

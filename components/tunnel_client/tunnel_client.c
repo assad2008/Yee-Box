@@ -519,6 +519,97 @@ static bool resolve_ipv4(const char *host, int timeout_ms, char addrs[][16], int
 /* TLS helpers                                                               */
 /* ------------------------------------------------------------------------- */
 
+#ifdef CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
+/* One cached TLS session ticket for the configured tunnel node. The refcount
+ * keeps an older session alive while a handshake still uses it after another
+ * task (control reconnect or parallel data connection) stores a newer one. */
+typedef struct {
+    esp_tls_client_session_t *session;
+    char ip[16];
+    uint16_t port;
+    char name[254];
+    int refs;
+    bool cached;
+} tls_sess_node_t;
+
+static tls_sess_node_t *s_tls_sess_cache;
+
+static tls_sess_node_t *tls_session_acquire(const char *ip, uint16_t port, const char *name)
+{
+    if (!s_lock || !ip || !name) return NULL;
+    tls_sess_node_t *node = NULL;
+    lock();
+    tls_sess_node_t *cur = s_tls_sess_cache;
+    if (cur && cur->cached && cur->session && cur->port == port &&
+        strcmp(cur->ip, ip) == 0 && strcmp(cur->name, name) == 0) {
+        cur->refs++;
+        node = cur;
+    }
+    unlock();
+    return node;
+}
+
+static void tls_session_release(tls_sess_node_t *node)
+{
+    if (!node) return;
+    esp_tls_client_session_t *drop = NULL;
+    bool free_node = false;
+    lock();
+    if (node->refs > 0) node->refs--;
+    if (!node->cached && node->refs == 0) {
+        free_node = true;
+        drop = node->session;
+        node->session = NULL;
+    }
+    unlock();
+    if (free_node) {
+        if (drop) esp_tls_free_client_session(drop);
+        free(node);
+    }
+}
+
+static void tls_session_store(const char *ip, uint16_t port, const char *name,
+                              esp_tls_client_session_t *session)
+{
+    if (!session || !ip || !name) {
+        if (session) esp_tls_free_client_session(session);
+        return;
+    }
+    tls_sess_node_t *node = ctrl_calloc(1, sizeof(*node));
+    if (!node) {
+        esp_tls_free_client_session(session);
+        return;
+    }
+    strlcpy(node->ip, ip, sizeof(node->ip));
+    node->port = port;
+    strlcpy(node->name, name, sizeof(node->name));
+    node->session = session;
+    node->refs = 1; /* cache owner */
+    node->cached = true;
+
+    tls_sess_node_t *old = NULL;
+    esp_tls_client_session_t *drop = NULL;
+    bool free_old = false;
+    lock();
+    old = s_tls_sess_cache;
+    s_tls_sess_cache = node;
+    if (old) {
+        old->cached = false;
+        if (old->refs > 0) old->refs--;
+        if (old->refs == 0) {
+            free_old = true;
+            drop = old->session;
+            old->session = NULL;
+        }
+    }
+    unlock();
+    if (free_old) {
+        if (drop) esp_tls_free_client_session(drop);
+        free(old);
+    }
+}
+#endif
+
 /* esp_tls_get_and_clear_error_type() reports the mbedTLS error as -ret (a
  * positive magnitude), while some callers may pass the negative code. */
 static bool mbedtls_error_is_verify(int err)
@@ -530,12 +621,60 @@ static bool mbedtls_error_is_verify(int err)
     return (mag >= 0x2700 && mag < 0x3000) || mag == 0x7A00;
 }
 
+/* Drive esp_tls_conn_new_async() with a monotonic deadline. Unlike
+ * esp_tls_conn_new_sync(), this sleeps on the socket between handshake steps
+ * and only applies cfg->client_session on the first call: ESP-IDF's
+ * esp_mbedtls_handshake() re-applies the cached session on every call, which
+ * fails after the first call already marked the handshake for resumption. */
+static int tls_conn_new_deadline(const char *ip, uint16_t port, esp_tls_cfg_t *cfg,
+                                 esp_tls_t *tls, int timeout_ms)
+{
+    int64_t deadline = now_ms() + (timeout_ms > 0 ? timeout_ms : 1);
+    bool first = true;
+    for (;;) {
+        int64_t now = now_ms();
+        if (now >= deadline) return -1;
+        int remain = (int)(deadline - now);
+        cfg->timeout_ms = remain;
+        int ret = esp_tls_conn_new_async(ip, (int)strlen(ip), port, cfg, tls);
+        if (ret == 1) return 1;
+        if (ret < 0) return -1;
+#ifdef CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
+        if (first && cfg->client_session != NULL) {
+            /* mbedtls_ssl_set_session() already ran; never re-apply it. */
+            cfg->client_session = NULL;
+        }
+#endif
+        first = false;
+        int fd = -1;
+        if (esp_tls_get_conn_sockfd(tls, &fd) == ESP_OK && fd >= 0) {
+            now = now_ms();
+            if (now >= deadline) return -1;
+            int64_t wait = deadline - now;
+            if (wait > 50) wait = 50;
+            fd_set rf;
+            FD_ZERO(&rf);
+            FD_SET(fd, &rf);
+            struct timeval tv = {
+                .tv_sec = (int)(wait / 1000),
+                .tv_usec = (int)((wait % 1000) * 1000),
+            };
+            select(fd + 1, &rf, NULL, NULL, &tv);
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+    }
+}
+
 /* Connect TLS to a numeric IPv4 address, verifying certificate for tls_name
  * (SNI and hostname check both use common_name). timeout_ms also bounds TCP.
+ * use_session_cache enables TLS session ticket resumption for the fixed
+ * tunnel node; probes leave the cache untouched.
  * Returns tls handle on success; on failure fills code (TLS_VERIFY_FAILED or
  * IO_ERROR / DATA_TLS_TIMEOUT depending on caller context). */
 static esp_tls_t *tls_connect_numeric(const char *ip, uint16_t port, const char *tls_name,
-                                      int timeout_ms, bool is_data, char code[32])
+                                      int timeout_ms, bool is_data, bool use_session_cache,
+                                      char code[32])
 {
     esp_tls_t *tls = esp_tls_init();
     if (!tls) {
@@ -549,10 +688,25 @@ static esp_tls_t *tls_connect_numeric(const char *ip, uint16_t port, const char 
     cfg.non_block = true;
     cfg.timeout_ms = timeout_ms;
     cfg.addr_family = ESP_TLS_AF_INET;
+#ifdef CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
+    tls_sess_node_t *sess_node = use_session_cache
+                                      ? tls_session_acquire(ip, port, tls_name ? tls_name : "")
+                                      : NULL;
+    if (sess_node) cfg.client_session = sess_node->session;
+#else
+    (void)use_session_cache;
+#endif
     int64_t t0 = now_ms();
-    int ret = esp_tls_conn_new_sync(ip, (int)strlen(ip), port, &cfg, tls);
+    int ret = tls_conn_new_deadline(ip, port, &cfg, tls, timeout_ms);
     int64_t elapsed = now_ms() - t0;
     if (ret == 1) {
+#ifdef CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
+        if (use_session_cache) {
+            esp_tls_client_session_t *saved = esp_tls_get_client_session(tls);
+            if (saved) tls_session_store(ip, port, tls_name ? tls_name : "", saved);
+        }
+        if (sess_node) tls_session_release(sess_node);
+#endif
         return tls;
     }
     int cert_flags = 0, mb_err = 0;
@@ -570,6 +724,9 @@ static esp_tls_t *tls_connect_numeric(const char *ip, uint16_t port, const char 
         strlcpy(code, YB_CODE_IO_ERROR, 32);
     }
     (void)elapsed;
+#ifdef CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
+    if (sess_node) tls_session_release(sess_node);
+#endif
     esp_tls_conn_destroy(tls);
     return NULL;
 }
@@ -1285,7 +1442,7 @@ static void handshake_worker_task(void *arg)
             session_fail(sid, sp->instance, "CANCELED", false);
             goto hs_done;
         }
-        esp_tls_t *tls = tls_connect_numeric(sp->server_ip, sp->server_port, sp->tls_name, 5000, true, code);
+        esp_tls_t *tls = tls_connect_numeric(sp->server_ip, sp->server_port, sp->tls_name, 5000, true, true, code);
         if (!tls) {
             shutdown(target_fd, SHUT_RDWR);
             close(target_fd);
@@ -1799,7 +1956,7 @@ static void run_connection(conn_result_t *res)
     strlcpy(s_node_ip, node_ip, sizeof(s_node_ip));
     unlock();
 
-    esp_tls_t *tls = tls_connect_numeric(node_ip, cfg->port, cfg->tls_name, 5000, false, code);
+    esp_tls_t *tls = tls_connect_numeric(node_ip, cfg->port, cfg->tls_name, 5000, false, true, code);
     if (!tls) {
         goto fail;
     }
@@ -3490,7 +3647,7 @@ cJSON *tunnel_client_probe_server(const char *host, int port, const char *tls_na
     char tls_err[32] = {0};
     int tls_budget = 5000 - (int)tcp_ms;
     if (tls_budget < 500) tls_budget = 500;
-    esp_tls_t *tls = tls_connect_numeric(addrs[0], (uint16_t)port, tls_name, tls_budget, false, tls_err);
+    esp_tls_t *tls = tls_connect_numeric(addrs[0], (uint16_t)port, tls_name, tls_budget, false, false, tls_err);
     int64_t tls_ms = now_ms() - t0;
     cJSON_AddNumberToObject(steps, "tlsMs", (double)tls_ms);
     if (!tls) {

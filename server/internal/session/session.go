@@ -311,6 +311,16 @@ func (r *Rule) FullHost() string { return r.fullHost }
 // TLSName returns the upstream certificate verification name for HTTPS rules.
 func (r *Rule) TLSName() string { return r.tlsName }
 
+// MaxSessions returns the current concurrent session cap for this rule.
+func (r *Rule) MaxSessions() int {
+	r.mgr.mu.Lock()
+	defer r.mgr.mu.Unlock()
+	return r.maxSessions
+}
+
+// IdleTimeout returns the relay idle timeout configured for this rule.
+func (r *Rule) IdleTimeout() time.Duration { return r.idleTimeout }
+
 // ACLAllows checks a real peer IPv4 address against the rule's allowedSources.
 // Domain rules intentionally ignore source restrictions.
 func (r *Rule) ACLAllows(ip netip.Addr) bool {
