@@ -51,6 +51,30 @@ int main(void)
             CHECK(strcmp(a.control_id, "0123456789abcdef0123456789abcdef") == 0);
             CHECK(a.heartbeat_sec == 15 && a.dead_sec == 45);
             CHECK(a.limits.max_sessions == 4 && a.limits.max_rules == 10);
+        } else if (strcmp(v->name, "auth_ok_domain") == 0) {
+            yb_auth_ok_t a;
+            CHECK(yb_parse_auth_ok(body, h.length, &a));
+            CHECK(a.heartbeat_sec == 30 && a.dead_sec == 90);
+            CHECK(a.domain_mode && a.limits.domain);
+            CHECK(a.limits.port_range_count == 0 && a.limits.source_cidr_count == 0);
+            CHECK(a.limits.max_rules == 16);
+        } else if (strcmp(v->name, "probe_ok_domain") == 0) {
+            yb_limits_t l;
+            CHECK(yb_parse_probe_ok(body, h.length, &l));
+            CHECK(l.domain && l.port_range_count == 0 && l.source_cidr_count == 0);
+        } else if (strcmp(v->name, "rule_sync_domain") == 0 || strcmp(v->name, "rule_sync_domain_auto") == 0) {
+            /* RULE_SYNC is built by the device; strict JSON + header checks above suffice */
+        } else if (strcmp(v->name, "rule_result_domain") == 0) {
+            yb_rule_result_t rr;
+            CHECK(yb_parse_rule_result(body, h.length, &rr));
+            CHECK(rr.rev == 7 && rr.count == 1 && strcmp(rr.results[0].code, "OK") == 0);
+            CHECK(rr.results[0].domain && rr.results[0].has_public_host);
+            CHECK(strcmp(rr.results[0].public_host, "office-web.link.pubapp.dev") == 0);
+        } else if (strcmp(v->name, "rule_result_domain_rejected") == 0) {
+            yb_rule_result_t rr;
+            CHECK(yb_parse_rule_result(body, h.length, &rr));
+            CHECK(rr.count == 1 && strcmp(rr.results[0].code, "DOMAIN_IN_USE") == 0);
+            CHECK(rr.results[0].domain && !rr.results[0].has_public_host);
         } else if (strcmp(v->name, "rule_sync") == 0) {
             /* RULE_SYNC is built by the device; strict JSON + header checks above suffice */
         } else if (strcmp(v->name, "rule_result") == 0) {
@@ -99,31 +123,134 @@ int main(void)
                                  ? yb_frame_decode_header(v->frame, &h)
                                  : YB_FRAME_BAD_LENGTH;
         bool rejected = (fr != YB_FRAME_OK);
+        bool not_applicable = false;
         if (!rejected && v->frame_len > YB_HEADER_SIZE) {
             size_t blen = v->frame_len - YB_HEADER_SIZE;
+            const char *body = (const char *)v->frame + YB_HEADER_SIZE;
             if (h.type == YB_MSG_FIN) {
-                rejected = true;
+                /* Any FIN frame with non-zero body must be rejected by header decode. */
+                rejected = (h.length != 0);
             } else if (yb_type_is_json(h.type)) {
-                if (!yb_json_validate_object((const char *)v->frame + YB_HEADER_SIZE, blen)) {
+                if (!yb_json_validate_object(body, blen)) {
                     rejected = true;
                 } else {
-                    const char *body = (const char *)v->frame + YB_HEADER_SIZE;
-                    if (strcmp(v->name, "ping_unknown_field") == 0) {
+                    /* Dispatch by actual wire message type, never by vector name. */
+                    switch (h.type) {
+                    case YB_MSG_AUTH_OK: {
+                        yb_auth_ok_t a;
+                        rejected = !yb_parse_auth_ok(body, blen, &a);
+                        break;
+                    }
+                    case YB_MSG_PROBE_OK: {
+                        yb_limits_t lim;
+                        rejected = !yb_parse_probe_ok(body, blen, &lim);
+                        break;
+                    }
+                    case YB_MSG_PONG:
                         rejected = !yb_parse_pong(body, blen);
-                    } else if (strcmp(v->name, "control_bad_request_id") == 0) {
-                        rejected = (h.request_id == 0);
+                        break;
+                    case YB_MSG_PING:
+                        if (h.request_id == 0) {
+                            rejected = true;
+                        } else {
+                            rejected = !yb_parse_pong(body, blen);
+                        }
+                        break;
+                    case YB_MSG_RULE_RESULT: {
+                        yb_rule_result_t rr;
+                        rejected = !yb_parse_rule_result(body, blen, &rr);
+                        break;
+                    }
+                    case YB_MSG_OPEN: {
+                        yb_open_t op;
+                        rejected = !yb_parse_open(body, blen, &op);
+                        break;
+                    }
+                    case YB_MSG_CANCEL: {
+                        yb_session_event_t ev;
+                        rejected = !yb_parse_cancel(body, blen, &ev);
+                        break;
+                    }
+                    case YB_MSG_STATS: {
+                        yb_stats_t st;
+                        rejected = !yb_parse_stats(body, blen, &st);
+                        break;
+                    }
+                    case YB_MSG_RULE_DOWN: {
+                        yb_rule_down_t rd;
+                        rejected = !yb_parse_rule_down(body, blen, &rd);
+                        break;
+                    }
+                    case YB_MSG_BIND: {
+                        yb_bind_t b;
+                        rejected = !yb_parse_bind(body, blen, &b);
+                        break;
+                    }
+                    case YB_MSG_READY: {
+                        char sid[33];
+                        rejected = !yb_parse_ready(body, blen, sid);
+                        break;
+                    }
+                    case YB_MSG_RST: {
+                        char code[32];
+                        rejected = !yb_parse_rst(body, blen, code);
+                        break;
+                    }
+                    case YB_MSG_ERROR: {
+                        yb_error_t err;
+                        rejected = !yb_parse_error(body, blen, &err);
+                        break;
+                    }
+                    case YB_MSG_AUTH:
+                    case YB_MSG_PROBE:
+                    case YB_MSG_RULE_SYNC:
+                        /* Go-only incoming frames: validated by Go protocol tests. */
+                        not_applicable = true;
+                        break;
+                    default:
+                        rejected = true;
+                        break;
                     }
                 }
             }
-            if (strcmp(v->name, "data_too_large") == 0) rejected = true;
-            if (strcmp(v->name, "unknown_type") == 0) rejected = true;
-            if (strcmp(v->name, "duplicate_key") == 0) rejected = true;
-            if (strcmp(v->name, "trailing_json") == 0) rejected = true;
         }
-        if (!rejected) {
+        if (!rejected && !not_applicable) {
             printf("FAIL invalid vector accepted: %s (%s)\n", v->name, v->body_hex);
             fails++;
         }
+    }
+
+    /* Direct valid vs invalid discrimination tests independent of vector names */
+    {
+        yb_rule_result_t rr;
+        const char *rr_valid_domain =
+            "{\"rev\":1,\"results\":[{\"id\":\"r1\",\"gen\":1,\"code\":\"OK\","
+            "\"publicHost\":\"nas.link.pubapp.dev\"}]}";
+        const char *rr_mixed =
+            "{\"rev\":1,\"results\":[{\"id\":\"r1\",\"gen\":1,\"code\":\"OK\","
+            "\"boundPort\":18080,\"publicHost\":\"r1.link.pubapp.dev\"}]}";
+        CHECK(yb_parse_rule_result(rr_valid_domain, strlen(rr_valid_domain), &rr));
+        CHECK(!yb_parse_rule_result(rr_mixed, strlen(rr_mixed), &rr));
+
+        yb_auth_ok_t ao;
+        const char *ao_valid_domain =
+            "{\"controlId\":\"0123456789abcdef0123456789abcdef\","
+            "\"heartbeatSec\":30,\"deadSec\":90,\"mode\":\"domain\","
+            "\"limits\":{\"maxRules\":16,\"maxSessions\":4,\"maxPending\":2,"
+            "\"bandwidthKbps\":0,\"queueTimeoutMs\":1500,\"maxQueued\":4}}";
+        const char *ao_bad_hb =
+            "{\"controlId\":\"0123456789abcdef0123456789abcdef\","
+            "\"heartbeatSec\":15,\"deadSec\":45,\"mode\":\"domain\","
+            "\"limits\":{\"maxRules\":16,\"maxSessions\":4,\"maxPending\":2,"
+            "\"bandwidthKbps\":0,\"queueTimeoutMs\":1500,\"maxQueued\":4}}";
+        const char *ao_with_ports =
+            "{\"controlId\":\"0123456789abcdef0123456789abcdef\","
+            "\"heartbeatSec\":30,\"deadSec\":90,\"mode\":\"domain\","
+            "\"limits\":{\"portRanges\":[[18080,18089]],\"maxRules\":16,\"maxSessions\":4,"
+            "\"maxPending\":2,\"bandwidthKbps\":0,\"queueTimeoutMs\":1500,\"maxQueued\":4}}";
+        CHECK(yb_parse_auth_ok(ao_valid_domain, strlen(ao_valid_domain), &ao));
+        CHECK(!yb_parse_auth_ok(ao_bad_hb, strlen(ao_bad_hb), &ao));
+        CHECK(!yb_parse_auth_ok(ao_with_ports, strlen(ao_with_ports), &ao));
     }
 
     /* Builders round-trip */
@@ -140,6 +267,26 @@ int main(void)
     CHECK(yb_build_rule_sync(3, 1, &r, 1, buf, cap, &len) == ESP_OK);
     yb_header_t h;
     CHECK(yb_frame_decode_header(buf, &h) == YB_FRAME_OK && h.type == YB_MSG_RULE_SYNC && h.request_id == 3);
+    /* Domain-mode snapshot builder */
+    memset(&r, 0, sizeof(r));
+    strcpy(r.id, "r7k2pm");
+    r.gen = 7; r.domain = true; strcpy(r.service_type, "http");
+    strcpy(r.subdomain, "office-web");
+    r.max_sessions = 2; r.idle_timeout_sec = 60; r.bandwidth_kbps = 0;
+    CHECK(yb_build_rule_sync(4, 7, &r, 1, buf, cap, &len) == ESP_OK);
+    CHECK(yb_json_validate_object((const char *)buf + YB_HEADER_SIZE, len - YB_HEADER_SIZE));
+    memset(&r, 0, sizeof(r));
+    strcpy(r.id, "nas-https");
+    r.gen = 7; r.domain = true; strcpy(r.service_type, "https");
+    strcpy(r.subdomain, "nas"); strcpy(r.tls_name, "nas.home.example");
+    r.max_sessions = 1; r.idle_timeout_sec = 120; r.bandwidth_kbps = 0;
+    CHECK(yb_build_rule_sync(5, 7, &r, 1, buf, cap, &len) == ESP_OK);
+    /* Domain auth/probe builders include mode=domain and validate 16-char id */
+    CHECK(yb_build_auth(1, "a2b3c4d5e6f7g2h3", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                        "2.1.0", 16, 4, 2, buf, cap, &len) == ESP_OK);
+    CHECK(strstr((const char *)buf + YB_HEADER_SIZE, "\"mode\":\"domain\"") != NULL);
+    CHECK(yb_build_auth(1, "box-01", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                        "2.1.0", 16, 4, 2, buf, cap, &len) == ESP_ERR_INVALID_ARG);
 
     if (fails == 0) printf("C protocol vectors: ALL PASS\n");
     else printf("C protocol vectors: %d FAILURES\n", fails);

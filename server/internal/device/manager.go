@@ -27,6 +27,9 @@ const (
 	DefaultWriteTimeout      = 5 * time.Second
 	DefaultPauseAfter        = 30 * time.Second
 	DefaultDeadAfter         = 45 * time.Second
+	DefaultDomainPauseAfter  = 60 * time.Second
+	DefaultDomainDeadAfter   = 90 * time.Second
+	DefaultReportInterval    = 30 * time.Second
 	DefaultStatsInterval     = 10 * time.Second
 	DefaultWatchdogInterval  = 200 * time.Millisecond
 	DefaultHandshakeSlots    = 16
@@ -105,6 +108,61 @@ type Manager struct {
 	wg        sync.WaitGroup // connection handler goroutines
 	controlWG sync.WaitGroup // control writer/watchdog/stats goroutines
 	closeOnce sync.Once
+
+	reportMu      sync.Mutex
+	reports       map[string]time.Time
+	localBindings map[string]string
+	reportStopCh  chan struct{}
+	reportDoneCh  chan struct{}
+	reportStarted atomic.Bool
+}
+
+func (m *Manager) bindDevice(internalID, deviceID, tokenHash string, now time.Time) error {
+	if m.opts.DomainBindAuthorized != nil {
+		return m.opts.DomainBindAuthorized(internalID, deviceID, tokenHash, now)
+	}
+	if m.opts.DomainBind != nil {
+		return m.opts.DomainBind(internalID, deviceID, now)
+	}
+	m.reportMu.Lock()
+	defer m.reportMu.Unlock()
+	if cur, ok := m.localBindings[internalID]; ok {
+		if cur != deviceID {
+			return errors.New("device already bound")
+		}
+		return nil
+	}
+	for in, id := range m.localBindings {
+		if id == deviceID && in != internalID {
+			return errors.New("device id in use")
+		}
+	}
+	m.localBindings[internalID] = deviceID
+	return nil
+}
+
+func (m *Manager) bindingFor(internalID string) (string, bool, error) {
+	if m.opts.DomainBoundID != nil {
+		return m.opts.DomainBoundID(internalID)
+	}
+	m.reportMu.Lock()
+	defer m.reportMu.Unlock()
+	id, ok := m.localBindings[internalID]
+	return id, ok, nil
+}
+
+func (m *Manager) deviceIDTaken(deviceID string) (bool, error) {
+	if m.opts.DomainDeviceIDTaken != nil {
+		return m.opts.DomainDeviceIDTaken(deviceID)
+	}
+	m.reportMu.Lock()
+	defer m.reportMu.Unlock()
+	for _, id := range m.localBindings {
+		if id == deviceID {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // NewManager creates a device manager. Start must be called to open the
@@ -137,6 +195,28 @@ func NewManager(cfgProvider ConfigProvider, hooks Hooks, opts Options) *Manager 
 	if opts.DeadAfter < opts.PauseAfter {
 		opts.DeadAfter = opts.PauseAfter
 	}
+	if opts.DomainPauseAfter <= 0 {
+		// Tests may override the legacy threshold to exercise timeouts quickly;
+		// honor explicit non-default values for domain devices too.
+		if opts.PauseAfter > 0 && opts.PauseAfter != DefaultPauseAfter {
+			opts.DomainPauseAfter = opts.PauseAfter
+		} else {
+			opts.DomainPauseAfter = DefaultDomainPauseAfter
+		}
+	}
+	if opts.DomainDeadAfter <= 0 {
+		if opts.DeadAfter > 0 && opts.DeadAfter != DefaultDeadAfter {
+			opts.DomainDeadAfter = opts.DeadAfter
+		} else {
+			opts.DomainDeadAfter = DefaultDomainDeadAfter
+		}
+	}
+	if opts.DomainDeadAfter < opts.DomainPauseAfter {
+		opts.DomainDeadAfter = opts.DomainPauseAfter
+	}
+	if opts.ReportInterval <= 0 {
+		opts.ReportInterval = DefaultReportInterval
+	}
 	if opts.StatsInterval <= 0 {
 		opts.StatsInterval = DefaultStatsInterval
 	}
@@ -151,17 +231,21 @@ func NewManager(cfgProvider ConfigProvider, hooks Hooks, opts Options) *Manager 
 	}
 	now := opts.Now
 	m := &Manager{
-		cfgProvider:  cfgProvider,
-		hooks:        hooks,
-		log:          opts.Logger,
-		opts:         opts,
-		now:          now,
-		limiter:      auth.NewLimiter(now),
-		acceptStopCh: make(chan struct{}),
-		acceptDone:   make(chan struct{}),
-		controls:     make(map[string]*Control),
-		history:      make(map[string][]HistoryEvent),
-		hsPerIP:      make(map[netip.Addr]int),
+		cfgProvider:   cfgProvider,
+		hooks:         hooks,
+		log:           opts.Logger,
+		opts:          opts,
+		now:           now,
+		limiter:       auth.NewLimiter(now),
+		acceptStopCh:  make(chan struct{}),
+		acceptDone:    make(chan struct{}),
+		controls:      make(map[string]*Control),
+		history:       make(map[string][]HistoryEvent),
+		hsPerIP:       make(map[netip.Addr]int),
+		reports:       make(map[string]time.Time),
+		localBindings: make(map[string]string),
+		reportStopCh:  make(chan struct{}),
+		reportDoneCh:  make(chan struct{}),
 	}
 	getCert := opts.GetCertificate
 	if getCert == nil {
@@ -208,8 +292,101 @@ func (m *Manager) Start() error {
 		m.lnMu.Unlock()
 		m.started.Store(true)
 		go m.acceptLoop()
+		if m.opts.DomainPersistReports != nil && m.reportStarted.CompareAndSwap(false, true) {
+			go m.reportLoop()
+		}
 	})
 	return m.startErr
+}
+
+func (m *Manager) noteReport(internalID string, at time.Time) {
+	if internalID == "" {
+		return
+	}
+	m.reportMu.Lock()
+	if prev, ok := m.reports[internalID]; !ok || at.After(prev) {
+		m.reports[internalID] = at
+	}
+	m.reportMu.Unlock()
+}
+
+// LastReported returns the in-memory latest valid report for a device,
+// falling back to the persistent hook.
+func (m *Manager) LastReported(internalID string) (time.Time, bool) {
+	m.reportMu.Lock()
+	at, ok := m.reports[internalID]
+	m.reportMu.Unlock()
+	if ok {
+		return at, true
+	}
+	if m.opts.DomainLastReported != nil {
+		return m.opts.DomainLastReported(internalID)
+	}
+	return time.Time{}, false
+}
+
+func (m *Manager) flushReports() {
+	if m.opts.DomainPersistReports == nil {
+		return
+	}
+	m.reportMu.Lock()
+	if len(m.reports) == 0 {
+		m.reportMu.Unlock()
+		return
+	}
+	batch := make(map[string]time.Time, len(m.reports))
+	for k, v := range m.reports {
+		batch[k] = v
+	}
+	m.reports = make(map[string]time.Time)
+	m.reportMu.Unlock()
+	if err := m.opts.DomainPersistReports(batch); err != nil {
+		// Keep unsaved timestamps for the next batch so a transient database
+		// failure does not lose the latest heartbeat report.
+		m.reportMu.Lock()
+		for id, at := range batch {
+			if cur, ok := m.reports[id]; !ok || at.After(cur) {
+				m.reports[id] = at
+			}
+		}
+		m.reportMu.Unlock()
+	}
+}
+
+func (m *Manager) flushReportNow(internalID string) {
+	if internalID == "" || m.opts.DomainPersistReports == nil {
+		return
+	}
+	m.reportMu.Lock()
+	at, ok := m.reports[internalID]
+	if ok {
+		delete(m.reports, internalID)
+	}
+	m.reportMu.Unlock()
+	if ok {
+		if err := m.opts.DomainPersistReports(map[string]time.Time{internalID: at}); err != nil {
+			m.reportMu.Lock()
+			if cur, exists := m.reports[internalID]; !exists || at.After(cur) {
+				m.reports[internalID] = at
+			}
+			m.reportMu.Unlock()
+		}
+	}
+}
+
+func (m *Manager) reportLoop() {
+	defer close(m.reportDoneCh)
+	ticker := time.NewTicker(m.opts.ReportInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.reportStopCh:
+			m.flushReports()
+			return
+		case <-ticker.C:
+			m.flushReports()
+		}
+	}
 }
 
 // Addr returns the bound access listener address (nil before Start).
@@ -465,26 +642,65 @@ func (m *Manager) writeErrorDirect(conn *tls.Conn, reqID uint32, code string, re
 	_ = conn.SetWriteDeadline(time.Time{})
 }
 
+func (m *Manager) resolveAuthDevice(cfg *config.Config, reportedID, token, mode string) (*config.Device, bool) {
+	if cfg == nil {
+		return nil, false
+	}
+	if mode == "domain" {
+		dev, ok := cfg.DeviceByTokenHash(auth.HashToken(token))
+		if !ok || dev == nil || !dev.IsDomain() || !dev.Enabled ||
+			!auth.VerifyToken(token, dev.TokenHashes) {
+			return nil, false
+		}
+		return dev, true
+	}
+	dev, ok := cfg.Device(reportedID)
+	if !ok || dev == nil || dev.IsDomain() || !dev.Enabled ||
+		!auth.VerifyToken(token, dev.TokenHashes) {
+		return nil, false
+	}
+	return dev, true
+}
+
 func (m *Manager) handleProbe(conn *tls.Conn, ip netip.Addr, p *protocol.Probe) {
 	cfg := m.cfgProvider.CurrentConfig()
-	var dev *config.Device
-	ok := false
-	if cfg != nil {
-		dev, ok = cfg.Device(p.DeviceID)
+	dev, ok := m.resolveAuthDevice(cfg, p.DeviceID, p.DeviceToken, p.Mode)
+	if ok && p.Mode == "domain" {
+		// PROBE must not consume a binding. It only verifies that an existing
+		// binding matches or that the pending device id is still available.
+		bound, has, err := m.bindingFor(dev.InternalID)
+		if err != nil {
+			ok = false
+		} else if has {
+			ok = bound == p.DeviceID
+		} else {
+			taken, terr := m.deviceIDTaken(p.DeviceID)
+			ok = terr == nil && !taken
+		}
 	}
-	if !ok || !dev.Enabled || !auth.VerifyToken(p.DeviceToken, dev.TokenHashes) {
+	if !ok {
 		m.limiter.RecordFailure(ip)
 		m.writeErrorDirect(conn, p.ReqID, "AUTH_FAILED", false)
 		m.log.Info("auth_failed", "event", "auth_failed", "deviceId", p.DeviceID,
 			"peerIp", ip.String(), "code", "AUTH_FAILED", "probe", true)
-		m.noteHistory(HistoryEvent{At: m.now(), DeviceID: p.DeviceID, Kind: "auth_failed", Code: "AUTH_FAILED", PeerIP: ip.String()})
+		var histDev string
+		if dev != nil {
+			histDev = dev.ID
+		} else {
+			histDev = p.DeviceID
+		}
+		m.noteHistory(HistoryEvent{At: m.now(), DeviceID: histDev, Kind: "auth_failed", Code: "AUTH_FAILED", PeerIP: ip.String()})
 		return
 	}
 	m.limiter.RecordSuccess(ip)
-	m.noteHistory(HistoryEvent{At: m.now(), DeviceID: p.DeviceID, Kind: "probe_ok", Code: "OK", Firmware: p.Firmware, PeerIP: ip.String()})
+	m.noteHistory(HistoryEvent{At: m.now(), DeviceID: dev.ID, Kind: "probe_ok", Code: "OK", Firmware: p.Firmware, PeerIP: ip.String()})
 	limits := NegotiateLimits(cfg, dev, p.Capacity)
+	respMode := ""
+	if p.Mode == "domain" {
+		respMode = "domain"
+	}
 	_ = conn.SetWriteDeadline(time.Now().Add(m.opts.AuthErrorTimeout))
-	err := protocol.WriteFrame(conn, &protocol.ProbeOK{ReqID: p.ReqID, Limits: limits})
+	err := protocol.WriteFrame(conn, &protocol.ProbeOK{ReqID: p.ReqID, Limits: limits, Mode: respMode})
 	_ = conn.SetWriteDeadline(time.Time{})
 	if err != nil {
 		m.log.Info("probe_write_failed", "event", "probe_write_failed",
@@ -542,14 +758,16 @@ func NegotiateLimits(cfg *config.Config, dev *config.Device, capacity protocol.C
 		maxQueued = maxSessions
 	}
 	limits := protocol.Limits{
-		PortRanges:     append([][2]int(nil), dev.PortRanges...),
-		SourceCidrs:    append([]string(nil), dev.SourceCidrs...),
 		MaxRules:       maxRules,
 		MaxSessions:    maxSessions,
 		MaxPending:     maxPending,
 		BandwidthKbps:  dev.BandwidthKbps,
 		QueueTimeoutMs: cfg.QueueTimeoutMs,
 		MaxQueued:      maxQueued,
+	}
+	if !dev.IsDomain() {
+		limits.PortRanges = append([][2]int(nil), dev.PortRanges...)
+		limits.SourceCidrs = append([]string(nil), dev.SourceCidrs...)
 	}
 	return limits
 }
@@ -562,12 +780,8 @@ func (m *Manager) handleAuth(conn *tls.Conn, ip netip.Addr, a *protocol.Auth) bo
 		return false
 	}
 	cfg := m.cfgProvider.CurrentConfig()
-	var dev *config.Device
-	ok := false
-	if cfg != nil {
-		dev, ok = cfg.Device(a.DeviceID)
-	}
-	if !ok || !dev.Enabled || !auth.VerifyToken(a.DeviceToken, dev.TokenHashes) {
+	dev, ok := m.resolveAuthDevice(cfg, a.DeviceID, a.DeviceToken, a.Mode)
+	if !ok {
 		m.limiter.RecordFailure(ip)
 		m.writeErrorDirect(conn, a.ReqID, "AUTH_FAILED", false)
 		m.log.Info("auth_failed", "event", "auth_failed", "deviceId", a.DeviceID,
@@ -575,9 +789,11 @@ func (m *Manager) handleAuth(conn *tls.Conn, ip netip.Addr, a *protocol.Auth) bo
 		return false
 	}
 	now := m.now()
+	tokenHash := auth.HashToken(a.DeviceToken)
 	var ctrl *Control
 	var limits protocol.Limits
 	busy, closing, authChanged := false, false, false
+	var bindErr error
 	// Registration loop: a stale existing generation is detached and cleaned
 	// up synchronously before the new generation is installed, so old
 	// listeners/ports are released before the device can send a new snapshot.
@@ -588,44 +804,69 @@ func (m *Manager) handleAuth(conn *tls.Conn, ip netip.Addr, a *protocol.Auth) bo
 		// a concurrent reload (swap + ReconcileConfig) and an in-flight AUTH
 		// cannot race into registering a revoked device or stale token.
 		curCfg := m.cfgProvider.CurrentConfig()
-		var curDev *config.Device
-		curOK := false
-		if curCfg != nil {
-			curDev, curOK = curCfg.Device(a.DeviceID)
+		curDev, curOK := m.resolveAuthDevice(curCfg, a.DeviceID, a.DeviceToken, a.Mode)
+		if curOK && (curDev.ID != dev.ID || curDev.InternalID != dev.InternalID || curDev.Mode != dev.Mode) {
+			curOK = false
 		}
-		if !curOK || !curDev.Enabled || !auth.VerifyToken(a.DeviceToken, curDev.TokenHashes) {
+		if !curOK {
 			authChanged = true
 		} else if m.closing.Load() {
 			closing = true
-		} else if existing := m.controls[a.DeviceID]; existing != nil && existing.healthyAt(now) {
+		} else if existing := m.controls[curDev.ID]; existing != nil && existing.healthyAt(now) {
 			busy = true
 		} else {
-			if existing := m.controls[a.DeviceID]; existing != nil {
-				delete(m.controls, a.DeviceID)
+			if existing := m.controls[curDev.ID]; existing != nil {
+				delete(m.controls, curDev.ID)
 				existing.closing.Store(true)
 				stale = existing
 			}
 			if stale == nil {
+				// Domain mode: commit the persistent internalId <-> deviceId binding
+				// while holding registryMu and after re-checking live auth state so
+				// a concurrent disable/reissue/retire cannot be overwritten by a
+				// stale AUTH request.
+				if a.Mode == "domain" {
+					if err := m.bindDevice(curDev.InternalID, a.DeviceID, tokenHash, now); err != nil {
+						bindErr = err
+						m.registryMu.Unlock()
+						break
+					}
+				}
 				limits = NegotiateLimits(curCfg, curDev, a.Capacity)
 				controlID := randomHex16()
+				domainMode := a.Mode == "domain"
+				pauseAfter, deadAfter := m.opts.PauseAfter, m.opts.DeadAfter
+				if domainMode {
+					pauseAfter, deadAfter = m.opts.DomainPauseAfter, m.opts.DomainDeadAfter
+				}
 				ctrl = &Control{
-					mgr:       m,
-					deviceID:  a.DeviceID,
-					controlID: controlID,
-					conn:      conn,
-					remoteIP:  ip,
-					dev:       curDev,
-					authCfg:   curCfg,
-					limits:    limits,
-					tokenHash: auth.HashToken(a.DeviceToken),
-					createdAt: now,
-					firmware:  a.Firmware,
-					capacity:  a.Capacity,
-					stopCh:    make(chan struct{}),
-					wakeCh:    make(chan struct{}, 1),
+					mgr:        m,
+					deviceID:   curDev.ID,
+					internalID: curDev.InternalID,
+					reportedID: func() string {
+						if domainMode {
+							return a.DeviceID
+						}
+						return ""
+					}(),
+					domainMode: domainMode,
+					pauseAfter: pauseAfter,
+					deadAfter:  deadAfter,
+					controlID:  controlID,
+					conn:       conn,
+					remoteIP:   ip,
+					dev:        curDev,
+					authCfg:    curCfg,
+					limits:     limits,
+					tokenHash:  tokenHash,
+					createdAt:  now,
+					firmware:   a.Firmware,
+					capacity:   a.Capacity,
+					stopCh:     make(chan struct{}),
+					wakeCh:     make(chan struct{}, 1),
 				}
 				ctrl.lastPing = now
-				m.controls[a.DeviceID] = ctrl
+				m.controls[curDev.ID] = ctrl
 				// Start control goroutines while holding the registry lock so
 				// Manager.Close cannot race WaitGroup.Add against Wait.
 				ctrl.start()
@@ -639,12 +880,21 @@ func (m *Manager) handleAuth(conn *tls.Conn, ip netip.Addr, a *protocol.Auth) bo
 		break
 	}
 
+	if bindErr != nil {
+		m.limiter.RecordFailure(ip)
+		m.writeErrorDirect(conn, a.ReqID, "AUTH_FAILED", false)
+		m.log.Warn("auth_binding_rejected", "event", "auth_binding_rejected",
+			"deviceId", a.DeviceID, "internalId", dev.InternalID,
+			"peerIp", ip.String(), "code", "AUTH_FAILED", "error", bindErr.Error())
+		m.noteHistory(HistoryEvent{At: m.now(), DeviceID: dev.ID, Kind: "auth_failed", Code: "AUTH_FAILED", Firmware: a.Firmware, PeerIP: ip.String()})
+		return false
+	}
 	if authChanged {
 		m.limiter.RecordFailure(ip)
 		m.writeErrorDirect(conn, a.ReqID, "AUTH_FAILED", false)
 		m.log.Info("auth_failed", "event", "auth_failed", "deviceId", a.DeviceID,
 			"peerIp", ip.String(), "code", "AUTH_FAILED", "reason", "config_changed")
-		m.noteHistory(HistoryEvent{At: m.now(), DeviceID: a.DeviceID, Kind: "auth_failed", Code: "AUTH_FAILED", Firmware: a.Firmware, PeerIP: ip.String()})
+		m.noteHistory(HistoryEvent{At: m.now(), DeviceID: dev.ID, Kind: "auth_failed", Code: "AUTH_FAILED", Firmware: a.Firmware, PeerIP: ip.String()})
 		return false
 	}
 	if closing {
@@ -657,29 +907,47 @@ func (m *Manager) handleAuth(conn *tls.Conn, ip netip.Addr, a *protocol.Auth) bo
 		m.writeErrorDirect(conn, a.ReqID, "DEVICE_BUSY", true)
 		m.log.Info("auth_busy", "event", "auth_busy", "deviceId", a.DeviceID,
 			"peerIp", ip.String(), "code", "DEVICE_BUSY")
-		m.noteHistory(HistoryEvent{At: m.now(), DeviceID: a.DeviceID, Kind: "auth_busy", Code: "DEVICE_BUSY", Firmware: a.Firmware, PeerIP: ip.String()})
+		m.noteHistory(HistoryEvent{At: m.now(), DeviceID: dev.ID, Kind: "auth_busy", Code: "DEVICE_BUSY", Firmware: a.Firmware, PeerIP: ip.String()})
 		return false
 	}
 	m.limiter.RecordSuccess(ip)
+	deviceName := dev.ID
+	if dev.IsDomain() {
+		deviceName = a.DeviceID
+	}
 	m.noteHistory(HistoryEvent{
-		At: m.now(), DeviceID: a.DeviceID, Kind: "auth_ok", ControlID: ctrl.controlID,
+		At: m.now(), DeviceID: ctrl.deviceID, Kind: "auth_ok", ControlID: ctrl.controlID,
 		Code: "OK", Firmware: a.Firmware, PeerIP: ip.String(),
 	})
 
 	controlID := ctrl.controlID
+	hb, dead := 15, 45
+	respMode := ""
+	if a.Mode == "domain" {
+		hb, dead = 30, 90
+		respMode = "domain"
+		m.noteReport(ctrl.internalID, m.now())
+	}
 	ack := &protocol.AuthOK{
 		ReqID:        a.ReqID,
 		ControlID:    controlID,
-		HeartbeatSec: 15,
-		DeadSec:      45,
+		HeartbeatSec: hb,
+		DeadSec:      dead,
 		Limits:       limits,
+		Mode:         respMode,
 	}
 	if !ctrl.enqueueMessage(ack, true) {
 		ctrl.Shutdown("QUEUE_FULL")
 		return true
 	}
 	m.log.Info("control_auth_ok", "event", "control_auth_ok",
-		"deviceId", a.DeviceID, "controlId", controlID, "peerIp", ip.String(),
+		"deviceId", deviceName, "managementId", ctrl.deviceID, "controlId", controlID,
+		"peerIp", ip.String(), "mode", func() string {
+			if a.Mode == "domain" {
+				return "domain"
+			}
+			return "legacy"
+		}(),
 		"firmware", a.Firmware, "maxRules", limits.MaxRules, "maxSessions", limits.MaxSessions,
 		"maxPending", limits.MaxPending, "maxQueued", limits.MaxQueued,
 		"bandwidthKbps", limits.BandwidthKbps)
@@ -687,7 +955,6 @@ func (m *Manager) handleAuth(conn *tls.Conn, ip netip.Addr, a *protocol.Auth) bo
 	m.readControlLoop(ctrl)
 	return true
 }
-
 func (m *Manager) readControlLoop(c *Control) {
 	for {
 		h, err := protocol.ReadHeader(c.conn)
@@ -792,6 +1059,9 @@ func sameDevicePolicy(a, b *config.Device) bool {
 	if a == nil || b == nil {
 		return false
 	}
+	if a.Mode != b.Mode || a.InternalID != b.InternalID {
+		return false
+	}
 	if a.MaxRules != b.MaxRules || a.MaxSessions != b.MaxSessions || a.MaxPending != b.MaxPending ||
 		a.MaxQueued != b.MaxQueued || a.BandwidthKbps != b.BandwidthKbps {
 		return false
@@ -833,7 +1103,8 @@ func (m *Manager) ReconcileConfig(newCfg *config.Config) (kept, revoked int) {
 	var toRevoke []*Control
 	for id, c := range m.controls {
 		dev, ok := newCfg.Device(id)
-		keep := ok && dev.Enabled && containsHash(dev.TokenHashes, c.tokenHash) && sameDevicePolicy(c.dev, dev)
+		keep := ok && dev.Enabled && dev.IsDomain() == c.domainMode &&
+			containsHash(dev.TokenHashes, c.tokenHash) && sameDevicePolicy(c.dev, dev)
 		if keep {
 			// Policy is identical; update the token-hash list snapshot so
 			// future reconciles compare against the current policy object.
@@ -882,6 +1153,11 @@ func (m *Manager) Close() {
 		for _, c := range ctrls {
 			c.Shutdown("SHUTDOWN")
 		}
+		if m.reportStarted.Load() {
+			close(m.reportStopCh)
+			<-m.reportDoneCh
+		}
+		m.flushReports()
 		m.wg.Wait()
 		m.controlWG.Wait()
 	})

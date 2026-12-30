@@ -60,6 +60,9 @@ typedef enum {
 #define YB_CODE_BAD_SNAPSHOT             "BAD_SNAPSHOT"
 #define YB_CODE_RULE_LIMIT               "RULE_LIMIT"
 #define YB_CODE_PORT_DENIED              "PORT_DENIED"
+#define YB_CODE_DOMAIN_INVALID           "DOMAIN_INVALID"
+#define YB_CODE_DOMAIN_IN_USE            "DOMAIN_IN_USE"
+#define YB_CODE_DOMAIN_ALLOC_FAILED      "DOMAIN_ALLOC_FAILED"
 #define YB_CODE_PORT_IN_USE              "PORT_IN_USE"
 #define YB_CODE_ACL_DENIED               "ACL_DENIED"
 #define YB_CODE_ACL_REQUIRED             "ACL_REQUIRED"
@@ -134,6 +137,9 @@ bool yb_json_parse_object_limit(const char *buf, size_t len, size_t max_len, cJS
  * ------------------------------------------------------------------------- */
 
 bool yb_valid_id(const char *s);                 /* ^[a-z0-9][a-z0-9_-]{0,31}$ */
+bool yb_valid_domain_device_id(const char *s);   /* ^[a-z2-7]{16}$ */
+bool yb_valid_subdomain_label(const char *s);    /* 1..63 [a-z0-9-], ends alnum */
+bool yb_valid_tls_name(const char *s);           /* lowercase DNS name or IPv4 */
 bool yb_valid_ipv4(const char *s);
 bool yb_valid_cidr_v4(const char *s);            /* canonical network address */
 bool yb_valid_token(const char *s);              /* 43 base64url chars */
@@ -174,6 +180,7 @@ typedef struct {
     int bandwidth_kbps;
     int queue_timeout_ms;
     int max_queued;
+    bool domain; /* domain-mode limits omit portRanges/sourceCidrs */
 } yb_limits_t;
 
 typedef struct {
@@ -181,14 +188,21 @@ typedef struct {
     int heartbeat_sec;
     int dead_sec;
     yb_limits_t limits;
+    bool domain_mode;
 } yb_auth_ok_t;
 
 typedef struct {
     char id[33];
     uint32_t gen;
+    /* Legacy (port/ACL) schema. */
     uint16_t remote_port;
     char allowed_sources[YB_MAX_SOURCES][20];
     int allowed_source_count;
+    /* Domain-mode schema. */
+    bool domain;
+    char service_type[8]; /* http | https | tcp */
+    char subdomain[64];   /* normalized label or empty */
+    char tls_name[254];   /* https only */
     int max_sessions;
     int idle_timeout_sec;
     int bandwidth_kbps;
@@ -200,6 +214,9 @@ typedef struct {
     char code[32];
     bool has_bound_port;
     uint16_t bound_port;
+    bool domain;
+    bool has_public_host;
+    char public_host[254];
 } yb_rule_result_item_t;
 
 typedef struct {

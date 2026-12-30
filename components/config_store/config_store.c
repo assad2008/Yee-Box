@@ -10,6 +10,7 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "esp_timer.h"
+#include "esp_random.h"
 
 #include "board_config.h"
 #include "yb_protocol.h"
@@ -17,7 +18,9 @@
 static const char *TAG = "config_store";
 
 #define NS_MAIN         "yb_main"
+#define NS_FACTORY      "yb_factory"
 #define NS_LEGACY       "panel"
+#define KEY_TUNNEL_ID   "tunnel_id"
 #define KEY_SLOT_A      "slot_a"
 #define KEY_SLOT_B      "slot_b"
 #define KEY_ACTIVE      "active"
@@ -66,6 +69,23 @@ static uint32_t crc32_update(uint32_t crc, const uint8_t *data, size_t len)
     return ~crc;
 }
 
+/* Forward declaration for credential helpers used during migration/commit. */
+static bool json_set_item(cJSON *obj, const char *key, cJSON *item)
+{
+    if (!obj || !key || !item) {
+        if (item) cJSON_Delete(item);
+        return false;
+    }
+    if (cJSON_GetObjectItemCaseSensitive(obj, key)) {
+        if (cJSON_ReplaceItemInObjectCaseSensitive(obj, key, item)) return true;
+        cJSON_Delete(item);
+        return false;
+    }
+    if (cJSON_AddItemToObject(obj, key, item)) return true;
+    cJSON_Delete(item);
+    return false;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Defaults and validation                                                   */
 /* ------------------------------------------------------------------------- */
@@ -79,12 +99,13 @@ cJSON *config_store_default_snapshot(void)
              "\"ntpServers\":[\"pool.ntp.org\"],\"logLevel\":\"info\"},"
              "\"menu\":{\"home\":\"/overview\",\"hidden\":[],\"order\":{}},"
              "\"wifi\":{\"profileId\":\"\",\"networkPrefix\":\"\"},"
-             "\"tunnel\":{\"enabled\":false,\"host\":\"\",\"port\":7443,"
-             "\"tlsServerName\":\"\",\"deviceId\":\"\",\"maxSessions\":%d,"
+             "\"tunnel\":{\"enabled\":false,\"host\":\"%s\",\"port\":%u,"
+             "\"tlsServerName\":\"%s\",\"deviceId\":\"\",\"maxSessions\":%d,"
              "\"extraTargetCidrs\":[],\"boundProfileId\":\"\",\"boundPrefix\":\"\","
              "\"bindReviewRequired\":false},"
              "\"rules\":[],\"tasks\":[]}",
-             YB_CFG_SCHEMA_VERSION, YB_BOARD_MAX_SESSIONS);
+             YB_CFG_SCHEMA_VERSION, YB_TUNNEL_SERVER_HOST, YB_TUNNEL_SERVER_PORT,
+             YB_TUNNEL_SERVER_TLS_NAME, YB_BOARD_MAX_SESSIONS);
     return cJSON_Parse(buf);
 }
 
@@ -171,6 +192,89 @@ static esp_err_t read_blob_alloc(nvs_handle_t h, const char *key, uint8_t **out,
     return ESP_OK;
 }
 
+static cJSON *read_creds_locked(nvs_handle_t h);
+static esp_err_t write_creds_locked(nvs_handle_t h, cJSON *creds);
+
+/* Convert a schema v1 snapshot into v2 in memory:
+ * - keep settings/menu/wifi/tasks
+ * - keep rule id/name/serviceType/target/limits; drop old public/port/ACL
+ *   fields; subdomain starts empty; old rules are disabled for safety
+ * - fixed server endpoint, ignore old host/port/TLS/deviceId
+ * - old tunnel token is cleared from credentials because it may belong to a
+ *   different node (done by caller after read). */
+static void migrate_snapshot_v1(cJSON *root)
+{
+    if (!root || !cJSON_IsObject(root)) return;
+    cJSON_ReplaceItemInObjectCaseSensitive(root, "schemaVersion", cJSON_CreateNumber(YB_CFG_SCHEMA_VERSION));
+
+    const cJSON *rules = cJSON_GetObjectItemCaseSensitive(root, "rules");
+    cJSON *new_rules = cJSON_CreateArray();
+    if (new_rules && rules && cJSON_IsArray(rules)) {
+        int idx = 0;
+        for (const cJSON *r = rules->child; r; r = r->next) {
+            if (!cJSON_IsObject(r)) continue;
+            cJSON *nr = cJSON_CreateObject();
+            if (!nr) continue;
+            const char *keep[] = { "id", "name", "serviceType", "targetHost", "targetPort",
+                                   "maxSessions", "connectTimeoutMs", "idleTimeoutSec",
+                                   "bandwidthKbps" };
+            for (size_t i = 0; i < sizeof(keep) / sizeof(keep[0]); i++) {
+                const cJSON *v = cJSON_GetObjectItemCaseSensitive(r, keep[i]);
+                if (v) cJSON_AddItemToObject(nr, keep[i], cJSON_Duplicate(v, true));
+            }
+            const cJSON *id = cJSON_GetObjectItemCaseSensitive(r, "id");
+            if (!cJSON_GetObjectItemCaseSensitive(nr, "name")) {
+                char auto_name[48];
+                const char *rid = (id && cJSON_IsString(id)) ? id->valuestring : "rule";
+                snprintf(auto_name, sizeof(auto_name), "规则 %s", rid);
+                cJSON_AddStringToObject(nr, "name", auto_name);
+            }
+            if (!cJSON_GetObjectItemCaseSensitive(nr, "serviceType")) {
+                cJSON_AddStringToObject(nr, "serviceType", "tcp");
+            }
+            cJSON_AddBoolToObject(nr, "enabled", false);
+            cJSON_AddStringToObject(nr, "subdomain", "");
+            const cJSON *svcj = cJSON_GetObjectItemCaseSensitive(nr, "serviceType");
+            if (svcj && cJSON_IsString(svcj) && strcmp(svcj->valuestring, "https") == 0) {
+                const cJSON *th = cJSON_GetObjectItemCaseSensitive(nr, "targetHost");
+                cJSON_AddStringToObject(nr, "tlsName",
+                                        (th && cJSON_IsString(th)) ? th->valuestring : "");
+            }
+            config_normalize_rule(nr, YB_BOARD_MAX_SESSIONS);
+            cJSON_AddItemToArray(new_rules, nr);
+            idx++;
+        }
+    }
+    if (!new_rules) new_rules = cJSON_CreateArray();
+    cJSON_ReplaceItemInObjectCaseSensitive(root, "rules", new_rules);
+
+    cJSON *tun = cJSON_GetObjectItemCaseSensitive(root, "tunnel");
+    cJSON *nt = cJSON_CreateObject();
+    if (nt) {
+        cJSON_AddBoolToObject(nt, "enabled", false);
+        cJSON_AddStringToObject(nt, "host", YB_TUNNEL_SERVER_HOST);
+        cJSON_AddNumberToObject(nt, "port", YB_TUNNEL_SERVER_PORT);
+        cJSON_AddStringToObject(nt, "tlsServerName", YB_TUNNEL_SERVER_TLS_NAME);
+        cJSON_AddStringToObject(nt, "deviceId", "");
+        const cJSON *ms = tun ? cJSON_GetObjectItemCaseSensitive(tun, "maxSessions") : NULL;
+        cJSON_AddNumberToObject(nt, "maxSessions",
+                                (ms && cJSON_IsNumber(ms)) ? ms->valuedouble : YB_BOARD_MAX_SESSIONS);
+        const cJSON *extra = tun ? cJSON_GetObjectItemCaseSensitive(tun, "extraTargetCidrs") : NULL;
+        cJSON_AddItemToObject(nt, "extraTargetCidrs",
+                              extra ? cJSON_Duplicate(extra, true) : cJSON_CreateArray());
+        const cJSON *bp = tun ? cJSON_GetObjectItemCaseSensitive(tun, "boundProfileId") : NULL;
+        const cJSON *bpre = tun ? cJSON_GetObjectItemCaseSensitive(tun, "boundPrefix") : NULL;
+        const cJSON *br = tun ? cJSON_GetObjectItemCaseSensitive(tun, "bindReviewRequired") : NULL;
+        cJSON_AddStringToObject(nt, "boundProfileId",
+                                (bp && cJSON_IsString(bp)) ? bp->valuestring : "");
+        cJSON_AddStringToObject(nt, "boundPrefix",
+                                (bpre && cJSON_IsString(bpre)) ? bpre->valuestring : "");
+        cJSON_AddBoolToObject(nt, "bindReviewRequired", cJSON_IsTrue(br));
+        config_normalize_tunnel(nt);
+        cJSON_ReplaceItemInObjectCaseSensitive(root, "tunnel", nt);
+    }
+}
+
 static esp_err_t read_slot(nvs_handle_t h, int slot, cJSON **root_out, uint32_t *gen_out)
 {
     uint8_t *blob = NULL;
@@ -194,8 +298,30 @@ static esp_err_t read_slot(nvs_handle_t h, int slot, cJSON **root_out, uint32_t 
     }
     cJSON *root = cJSON_ParseWithLength((const char *)blob + REC_HDR_SIZE, hdr.len);
     free(blob);
-    if (!root || !snapshot_structure_valid(root)) {
+    if (!root || !cJSON_IsObject(root)) {
         if (root) cJSON_Delete(root);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    /* Detect old schema version before running the v2 structure check. */
+    const cJSON *sv = cJSON_GetObjectItemCaseSensitive(root, "schemaVersion");
+    if (sv && cJSON_IsNumber(sv) && sv->valueint == 1) {
+        migrate_snapshot_v1(root);
+        /* Clear any legacy token: it may belong to another node and the
+         * replacement credential is entered explicitly on the new endpoint. */
+        cJSON *creds = read_creds_locked(h);
+        if (creds) {
+            bool ok = json_set_item(creds, "tunnelToken", cJSON_CreateString(""));
+            cJSON_DeleteItemFromObjectCaseSensitive(creds, "tunnelTokenPending");
+            cJSON_DeleteItemFromObjectCaseSensitive(creds, "tunnelTokenPendingClear");
+            cJSON_DeleteItemFromObjectCaseSensitive(creds, "tunnelTokenPendingActive");
+            cJSON_DeleteItemFromObjectCaseSensitive(creds, "tunnelTokenPendingRev");
+            if (ok) write_creds_locked(h, creds);
+            cJSON_Delete(creds);
+        }
+        ESP_LOGW(TAG, "migrated schema v1 snapshot to v2 (rules disabled, tunnel token cleared)");
+    }
+    if (!snapshot_structure_valid(root)) {
+        cJSON_Delete(root);
         return ESP_ERR_INVALID_RESPONSE;
     }
     const cJSON *rev = cJSON_GetObjectItemCaseSensitive(root, "revision");
@@ -265,6 +391,49 @@ static esp_err_t write_active_ptr(nvs_handle_t h, int slot, uint32_t gen)
 /* ------------------------------------------------------------------------- */
 /* Init / load                                                               */
 /* ------------------------------------------------------------------------- */
+
+static void reconcile_staged_token_locked(nvs_handle_t h, uint32_t loaded_rev)
+{
+    cJSON *creds = read_creds_locked(h);
+    if (!creds) return;
+    cJSON *active = cJSON_GetObjectItemCaseSensitive(creds, "tunnelTokenPendingActive");
+    if (!active || !cJSON_IsTrue(active)) {
+        cJSON_Delete(creds);
+        return;
+    }
+    cJSON *rev_j = cJSON_GetObjectItemCaseSensitive(creds, "tunnelTokenPendingRev");
+    bool has_rev = rev_j && cJSON_IsNumber(rev_j) && rev_j->valuedouble >= 1;
+    bool match = has_rev && ((uint32_t)rev_j->valuedouble == loaded_rev);
+    bool ok = true;
+    if (match) {
+        cJSON *clear = cJSON_GetObjectItemCaseSensitive(creds, "tunnelTokenPendingClear");
+        cJSON *pending = cJSON_GetObjectItemCaseSensitive(creds, "tunnelTokenPending");
+        if (clear && cJSON_IsTrue(clear)) {
+            ok = json_set_item(creds, "tunnelToken", cJSON_CreateString(""));
+        } else if (pending && cJSON_IsString(pending)) {
+            ok = json_set_item(creds, "tunnelToken", cJSON_CreateString(pending->valuestring));
+        } else {
+            ok = false;
+        }
+    }
+    cJSON_DeleteItemFromObjectCaseSensitive(creds, "tunnelTokenPending");
+    cJSON_DeleteItemFromObjectCaseSensitive(creds, "tunnelTokenPendingClear");
+    cJSON_DeleteItemFromObjectCaseSensitive(creds, "tunnelTokenPendingActive");
+    cJSON_DeleteItemFromObjectCaseSensitive(creds, "tunnelTokenPendingRev");
+    if (ok) {
+        esp_err_t werr = write_creds_locked(h, creds);
+        if (werr != ESP_OK) {
+            ESP_LOGE(TAG, "reconcile staged token write failed: %s", esp_err_to_name(werr));
+        } else if (match) {
+            ESP_LOGI(TAG, "reconciled staged tunnel token for rev %u", (unsigned)loaded_rev);
+        } else {
+            ESP_LOGW(TAG, "discarded stale staged tunnel token (loaded rev %u)", (unsigned)loaded_rev);
+        }
+    } else {
+        ESP_LOGE(TAG, "staged tunnel token record corrupt for rev %u", (unsigned)loaded_rev);
+    }
+    cJSON_Delete(creds);
+}
 
 static void load_initial(void)
 {
@@ -344,6 +513,7 @@ static void load_initial(void)
             s_active_slot = active_slot;
             s_active_gen = gen;
             s_recovery = false;
+            reconcile_staged_token_locked(h, gen);
             ESP_LOGI(TAG, "loaded config slot %c rev %u", active_slot ? 'B' : 'A', (unsigned)gen);
             nvs_close(h);
             return;
@@ -419,11 +589,79 @@ char *config_store_serialize(const cJSON *root)
     return cJSON_PrintUnformatted(root);
 }
 
-esp_err_t config_store_commit(const cJSON *candidate, uint32_t expected_rev,
-                              const char *scope, uint32_t *new_rev,
-                              char *err_code, size_t code_sz,
-                              char *err_field, size_t field_sz,
-                              char *err_msg, size_t msg_sz)
+static esp_err_t stage_tunnel_token_locked(nvs_handle_t h, const char *token, uint32_t target_rev)
+{
+    cJSON *creds = read_creds_locked(h);
+    if (!creds) return ESP_ERR_NO_MEM;
+    bool clear = (!token || token[0] == '\0');
+    bool ok = json_set_item(creds, "tunnelTokenPending", cJSON_CreateString(clear ? "" : token)) &&
+              json_set_item(creds, "tunnelTokenPendingClear", cJSON_CreateBool(clear)) &&
+              json_set_item(creds, "tunnelTokenPendingActive", cJSON_CreateBool(true));
+    if (ok && target_rev > 0) {
+        ok = json_set_item(creds, "tunnelTokenPendingRev", cJSON_CreateNumber(target_rev));
+    } else if (ok) {
+        cJSON_DeleteItemFromObjectCaseSensitive(creds, "tunnelTokenPendingRev");
+    }
+    esp_err_t err = ok ? write_creds_locked(h, creds) : ESP_ERR_NO_MEM;
+    cJSON_Delete(creds);
+    return err;
+}
+
+static esp_err_t activate_staged_token_locked(nvs_handle_t h, bool require_present)
+{
+    cJSON *creds = read_creds_locked(h);
+    if (!creds) return ESP_ERR_NO_MEM;
+    cJSON *active = cJSON_GetObjectItemCaseSensitive(creds, "tunnelTokenPendingActive");
+    if (!active || !cJSON_IsTrue(active)) {
+        cJSON_Delete(creds);
+        return require_present ? ESP_ERR_INVALID_STATE : ESP_OK;
+    }
+    cJSON *clear = cJSON_GetObjectItemCaseSensitive(creds, "tunnelTokenPendingClear");
+    cJSON *pending = cJSON_GetObjectItemCaseSensitive(creds, "tunnelTokenPending");
+    const char *val = NULL;
+    if (clear && cJSON_IsTrue(clear)) {
+        val = "";
+    } else if (pending && cJSON_IsString(pending)) {
+        val = pending->valuestring;
+    } else {
+        cJSON_Delete(creds);
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!json_set_item(creds, "tunnelToken", cJSON_CreateString(val))) {
+        cJSON_Delete(creds);
+        return ESP_ERR_NO_MEM;
+    }
+    cJSON_DeleteItemFromObjectCaseSensitive(creds, "tunnelTokenPending");
+    cJSON_DeleteItemFromObjectCaseSensitive(creds, "tunnelTokenPendingClear");
+    cJSON_DeleteItemFromObjectCaseSensitive(creds, "tunnelTokenPendingActive");
+    cJSON_DeleteItemFromObjectCaseSensitive(creds, "tunnelTokenPendingRev");
+    esp_err_t err = write_creds_locked(h, creds);
+    cJSON_Delete(creds);
+    return err;
+}
+
+static void discard_staged_token_locked(nvs_handle_t h)
+{
+    cJSON *creds = read_creds_locked(h);
+    if (!creds) return;
+    cJSON *active = cJSON_GetObjectItemCaseSensitive(creds, "tunnelTokenPendingActive");
+    if (active && cJSON_IsTrue(active)) {
+        cJSON_DeleteItemFromObjectCaseSensitive(creds, "tunnelTokenPending");
+        cJSON_DeleteItemFromObjectCaseSensitive(creds, "tunnelTokenPendingClear");
+        cJSON_DeleteItemFromObjectCaseSensitive(creds, "tunnelTokenPendingActive");
+        cJSON_DeleteItemFromObjectCaseSensitive(creds, "tunnelTokenPendingRev");
+        write_creds_locked(h, creds);
+    }
+    cJSON_Delete(creds);
+}
+
+esp_err_t config_store_commit_with_token(const cJSON *candidate, uint32_t expected_rev,
+                                         const char *scope,
+                                         bool update_token, const char *token,
+                                         uint32_t *new_rev,
+                                         char *err_code, size_t code_sz,
+                                         char *err_field, size_t field_sz,
+                                         char *err_msg, size_t msg_sz)
 {
     if (err_code && code_sz) err_code[0] = '\0';
     if (err_field && field_sz) err_field[0] = '\0';
@@ -449,10 +687,13 @@ esp_err_t config_store_commit(const cJSON *candidate, uint32_t expected_rev,
         xSemaphoreGiveRecursive(s_lock);
         return ESP_ERR_NO_MEM;
     }
-    cJSON_ReplaceItemInObjectCaseSensitive(copy, "schemaVersion",
-                                           cJSON_CreateNumber(YB_CFG_SCHEMA_VERSION));
     uint32_t rev = s_revision + 1;
-    cJSON_ReplaceItemInObjectCaseSensitive(copy, "revision", cJSON_CreateNumber(rev));
+    if (!json_set_item(copy, "schemaVersion", cJSON_CreateNumber(YB_CFG_SCHEMA_VERSION)) ||
+        !json_set_item(copy, "revision", cJSON_CreateNumber(rev))) {
+        cJSON_Delete(copy);
+        xSemaphoreGiveRecursive(s_lock);
+        return ESP_ERR_NO_MEM;
+    }
 
     char *json = cJSON_PrintUnformatted(copy);
     if (!json) {
@@ -498,20 +739,57 @@ esp_err_t config_store_commit(const cJSON *candidate, uint32_t expected_rev,
         return err;
     }
 
+    if (update_token) {
+        err = stage_tunnel_token_locked(h, token, rev);
+        if (err != ESP_OK) {
+            nvs_close(h);
+            if (err_code && code_sz) strlcpy(err_code, "TOKEN_STORE_FAILED", code_sz);
+            if (err_field && field_sz) strlcpy(err_field, "deviceToken", field_sz);
+            if (err_msg && msg_sz) strlcpy(err_msg, "令牌暂存失败", msg_sz);
+            cJSON_Delete(copy);
+            xSemaphoreGiveRecursive(s_lock);
+            return err;
+        }
+    }
+
     bool have_active = (s_active_slot == 0 || s_active_slot == 1);
+    int prev_slot = s_active_slot;
+    uint32_t prev_gen = s_active_gen;
     int target_slot = have_active ? 1 - s_active_slot : 0;
     err = write_snapshot_blob(h, target_slot, copy, rev);
     if (err == ESP_OK) {
         err = write_active_ptr(h, target_slot, rev);
     }
-    nvs_close(h);
     if (err != ESP_OK) {
+        if (update_token) discard_staged_token_locked(h);
+        nvs_close(h);
         if (err_code && code_sz) strlcpy(err_code, "CONFIG_WRITE_FAILED", code_sz);
         if (err_msg && msg_sz) strlcpy(err_msg, "配置写入或校验失败", msg_sz);
         cJSON_Delete(copy);
         xSemaphoreGiveRecursive(s_lock);
         return err;
     }
+
+    if (update_token) {
+        err = activate_staged_token_locked(h, true);
+        if (err != ESP_OK) {
+            if (have_active && prev_slot >= 0) {
+                esp_err_t rb = write_active_ptr(h, prev_slot, prev_gen);
+                if (rb != ESP_OK) {
+                    ESP_LOGE(TAG, "rollback active ptr failed after token error: %s", esp_err_to_name(rb));
+                }
+            }
+            discard_staged_token_locked(h);
+            nvs_close(h);
+            if (err_code && code_sz) strlcpy(err_code, "TOKEN_STORE_FAILED", code_sz);
+            if (err_field && field_sz) strlcpy(err_field, "deviceToken", field_sz);
+            if (err_msg && msg_sz) strlcpy(err_msg, "令牌生效失败，已保留原配置", msg_sz);
+            cJSON_Delete(copy);
+            xSemaphoreGiveRecursive(s_lock);
+            return err;
+        }
+    }
+    nvs_close(h);
 
     if (s_root) cJSON_Delete(s_root);
     s_root = copy;
@@ -527,6 +805,49 @@ esp_err_t config_store_commit(const cJSON *candidate, uint32_t expected_rev,
     esp_event_post(YB_EVENT, YB_EVENT_CONFIG_CHANGED, &ev, sizeof(ev), 0);
     ESP_LOGI(TAG, "config committed rev=%u scope=%s slot=%c",
              (unsigned)rev, ev.scope, target_slot ? 'B' : 'A');
+    return ESP_OK;
+}
+
+esp_err_t config_store_commit(const cJSON *candidate, uint32_t expected_rev,
+                              const char *scope, uint32_t *new_rev,
+                              char *err_code, size_t code_sz,
+                              char *err_field, size_t field_sz,
+                              char *err_msg, size_t msg_sz)
+{
+    return config_store_commit_with_token(candidate, expected_rev, scope,
+                                          false, NULL, new_rev,
+                                          err_code, code_sz, err_field, field_sz,
+                                          err_msg, msg_sz);
+}
+
+esp_err_t config_store_get_tunnel_state(cJSON **snap_out, char token_out[44], bool *token_set)
+{
+    if (snap_out) *snap_out = NULL;
+    if (token_out) token_out[0] = '\0';
+    if (token_set) *token_set = false;
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    xSemaphoreTakeRecursive(s_lock, portMAX_DELAY);
+    if (snap_out) {
+        *snap_out = s_root ? cJSON_Duplicate(s_root, true) : NULL;
+        if (!*snap_out) {
+            xSemaphoreGiveRecursive(s_lock);
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    nvs_handle_t h;
+    if (open_main(NVS_READONLY, &h) == ESP_OK) {
+        cJSON *creds = read_creds_locked(h);
+        nvs_close(h);
+        if (creds) {
+            cJSON *tok = cJSON_GetObjectItemCaseSensitive(creds, "tunnelToken");
+            if (tok && cJSON_IsString(tok) && tok->valuestring[0] != '\0') {
+                if (token_out) strlcpy(token_out, tok->valuestring, 44);
+                if (token_set) *token_set = true;
+            }
+            cJSON_Delete(creds);
+        }
+    }
+    xSemaphoreGiveRecursive(s_lock);
     return ESP_OK;
 }
 
@@ -628,12 +949,21 @@ esp_err_t config_store_wifi_set(const char *ssid, const char *security,
         return ESP_ERR_NO_MEM;
     }
     cJSON *wifi = cJSON_CreateObject();
-    if (wifi) {
-        cJSON_AddStringToObject(wifi, "ssid", ssid);
-        cJSON_AddStringToObject(wifi, "security", security);
-        cJSON_AddStringToObject(wifi, "password", password);
-        cJSON_AddBoolToObject(wifi, "hidden", hidden);
-        cJSON_ReplaceItemInObjectCaseSensitive(creds, "wifi", wifi);
+    if (!wifi) {
+        cJSON_Delete(creds);
+        nvs_close(h);
+        xSemaphoreGiveRecursive(s_lock);
+        return ESP_ERR_NO_MEM;
+    }
+    cJSON_AddStringToObject(wifi, "ssid", ssid);
+    cJSON_AddStringToObject(wifi, "security", security);
+    cJSON_AddStringToObject(wifi, "password", password);
+    cJSON_AddBoolToObject(wifi, "hidden", hidden);
+    if (!json_set_item(creds, "wifi", wifi)) {
+        cJSON_Delete(creds);
+        nvs_close(h);
+        xSemaphoreGiveRecursive(s_lock);
+        return ESP_ERR_NO_MEM;
     }
     err = write_creds_locked(h, creds);
     cJSON_Delete(creds);
@@ -658,8 +988,12 @@ esp_err_t config_store_set_tunnel_token(const char *token)
         xSemaphoreGiveRecursive(s_lock);
         return ESP_ERR_NO_MEM;
     }
-    cJSON_ReplaceItemInObjectCaseSensitive(creds, "tunnelToken",
-                                           cJSON_CreateString(token ? token : ""));
+    if (!json_set_item(creds, "tunnelToken", cJSON_CreateString(token ? token : ""))) {
+        cJSON_Delete(creds);
+        nvs_close(h);
+        xSemaphoreGiveRecursive(s_lock);
+        return ESP_ERR_NO_MEM;
+    }
     err = write_creds_locked(h, creds);
     cJSON_Delete(creds);
     nvs_close(h);
@@ -680,6 +1014,141 @@ bool config_store_get_tunnel_token(char out[44])
     }
     cJSON_Delete(creds);
     return ok;
+}
+
+static bool valid_tunnel_id_str(const char *s)
+{
+    if (!s || strlen(s) != 16) return false;
+    for (int i = 0; i < 16; i++) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '2' && c <= '7'))) return false;
+    }
+    return true;
+}
+
+/* Encode 10 random bytes (80 bits) as 16 lowercase RFC 4648 Base32 chars,
+ * MSB first, without padding. */
+static void encode_tunnel_id_10(const uint8_t in[10], char out[17])
+{
+    static const char alphabet[] = "abcdefghijklmnopqrstuvwxyz234567";
+    uint32_t acc = 0;
+    int bits = 0;
+    int oi = 0;
+    for (int i = 0; i < 10; i++) {
+        acc = (acc << 8) | in[i];
+        bits += 8;
+        while (bits >= 5) {
+            bits -= 5;
+            out[oi++] = alphabet[(acc >> bits) & 0x1f];
+        }
+    }
+    out[oi] = '\0';
+}
+
+static esp_err_t read_tunnel_id_from_nvs(char out[17], bool *found)
+{
+    *found = false;
+    nvs_handle_t h;
+    esp_err_t err = nvs_open_from_partition("nvs", NS_FACTORY, NVS_READONLY, &h);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return ESP_OK;
+    if (err != ESP_OK) return err;
+    char buf[17] = {0};
+    size_t len = sizeof(buf);
+    err = nvs_get_str(h, KEY_TUNNEL_ID, buf, &len);
+    nvs_close(h);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return ESP_OK;
+    if (err != ESP_OK) return err;
+    if (len != 17 || !valid_tunnel_id_str(buf)) return ESP_ERR_INVALID_STATE;
+    memcpy(out, buf, 17);
+    *found = true;
+    return ESP_OK;
+}
+
+esp_err_t config_store_tunnel_id(char out[17])
+{
+    if (out) out[0] = '\0';
+    if (s_lock) xSemaphoreTakeRecursive(s_lock, portMAX_DELAY);
+    char buf[17] = {0};
+    bool found = false;
+    esp_err_t err = read_tunnel_id_from_nvs(buf, &found);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "read tunnel_id failed: %s", esp_err_to_name(err));
+        if (s_lock) xSemaphoreGiveRecursive(s_lock);
+        return err;
+    }
+    if (!found) {
+        uint8_t rnd[10];
+        esp_fill_random(rnd, sizeof(rnd));
+        encode_tunnel_id_10(rnd, buf);
+        if (!valid_tunnel_id_str(buf)) {
+            if (s_lock) xSemaphoreGiveRecursive(s_lock);
+            return ESP_ERR_INVALID_STATE;
+        }
+        nvs_handle_t h;
+        err = nvs_open_from_partition("nvs", NS_FACTORY, NVS_READWRITE, &h);
+        if (err != ESP_OK) {
+            if (s_lock) xSemaphoreGiveRecursive(s_lock);
+            return err;
+        }
+        err = nvs_set_str(h, KEY_TUNNEL_ID, buf);
+        if (err == ESP_OK) err = nvs_commit(h);
+        nvs_close(h);
+        if (err != ESP_OK) {
+            if (s_lock) xSemaphoreGiveRecursive(s_lock);
+            return err;
+        }
+        char verify[17] = {0};
+        bool vfound = false;
+        err = read_tunnel_id_from_nvs(verify, &vfound);
+        if (err != ESP_OK || !vfound || strcmp(verify, buf) != 0) {
+            err = err != ESP_OK ? err : ESP_ERR_INVALID_STATE;
+            if (s_lock) xSemaphoreGiveRecursive(s_lock);
+            return err;
+        }
+    }
+    if (out) memcpy(out, buf, 17);
+    if (s_lock) xSemaphoreGiveRecursive(s_lock);
+    return ESP_OK;
+}
+
+esp_err_t config_store_stage_tunnel_token(const char *token)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    xSemaphoreTakeRecursive(s_lock, portMAX_DELAY);
+    nvs_handle_t h;
+    esp_err_t err = open_main(NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = stage_tunnel_token_locked(h, token, 0);
+        nvs_close(h);
+    }
+    xSemaphoreGiveRecursive(s_lock);
+    return err;
+}
+
+esp_err_t config_store_activate_staged_token(void)
+{
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    xSemaphoreTakeRecursive(s_lock, portMAX_DELAY);
+    nvs_handle_t h;
+    esp_err_t err = open_main(NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = activate_staged_token_locked(h, true);
+        nvs_close(h);
+    }
+    xSemaphoreGiveRecursive(s_lock);
+    return err;
+}
+
+void config_store_discard_staged_token(void)
+{
+    if (!s_lock) return;
+    xSemaphoreTakeRecursive(s_lock, portMAX_DELAY);
+    nvs_handle_t h;
+    if (open_main(NVS_READWRITE, &h) == ESP_OK) {
+        discard_staged_token_locked(h);
+        nvs_close(h);
+    }
+    xSemaphoreGiveRecursive(s_lock);
 }
 
 /* ------------------------------------------------------------------------- */

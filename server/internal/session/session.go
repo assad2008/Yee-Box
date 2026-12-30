@@ -85,6 +85,13 @@ type AdmissionHook interface {
 	AllowConnection(deviceID, ruleID string, port int, peer netip.Addr) (allowed bool, code string)
 }
 
+// DomainAdmissionHook is optionally implemented by AdmissionHook for domain
+// rules, which ignore visitor IP/CIDR restrictions while retaining device,
+// maintenance, pause and quota checks.
+type DomainAdmissionHook interface {
+	AllowDomainConnection(deviceID, ruleID string) (allowed bool, code string)
+}
+
 // SessionInfo is a point-in-time view of one queued connection or live session
 // for the management console. Peer addresses are returned raw; the admin layer
 // masks them according to permission.
@@ -223,6 +230,12 @@ type RuleParams struct {
 	MaxSessions    int
 	IdleTimeoutSec int
 	BandwidthKbps  int
+
+	Domain      bool
+	ServiceType string
+	Label       string
+	FullHost    string
+	TLSName     string
 }
 
 // Rule is one live rule instance owned by a control generation. Its queues and
@@ -241,6 +254,12 @@ type Rule struct {
 	idleTimeout  time.Duration
 	deviceBucket *relay.Bucket
 	ruleBucket   *relay.Bucket
+
+	domain      bool
+	serviceType string
+	label       string
+	fullHost    string
+	tlsName     string
 
 	closed       bool // guarded by mgr.mu
 	closedAtomic atomic.Bool
@@ -271,14 +290,33 @@ func (r *Rule) RuleID() string { return r.ruleID }
 // Gen returns the rule generation.
 func (r *Rule) Gen() uint32 { return r.gen }
 
-// RemotePort returns the authorized public TCP port.
+// RemotePort returns the authorized public TCP port (0 for domain rules).
 func (r *Rule) RemotePort() int { return r.remotePort }
 
 // Instance returns the unique runtime instance id.
 func (r *Rule) Instance() uint64 { return r.instance }
 
+// IsDomain reports whether this is a domain-mode rule.
+func (r *Rule) IsDomain() bool { return r.domain }
+
+// ServiceType returns http/https/tcp for domain rules.
+func (r *Rule) ServiceType() string { return r.serviceType }
+
+// Label returns the normalized subdomain label for domain rules.
+func (r *Rule) Label() string { return r.label }
+
+// FullHost returns the full public hostname for domain rules.
+func (r *Rule) FullHost() string { return r.fullHost }
+
+// TLSName returns the upstream certificate verification name for HTTPS rules.
+func (r *Rule) TLSName() string { return r.tlsName }
+
 // ACLAllows checks a real peer IPv4 address against the rule's allowedSources.
+// Domain rules intentionally ignore source restrictions.
 func (r *Rule) ACLAllows(ip netip.Addr) bool {
+	if r.domain {
+		return true
+	}
 	if !ip.Is4() || ip.Is4In6() {
 		return false
 	}
@@ -292,7 +330,7 @@ func (r *Rule) ACLAllows(ip netip.Addr) bool {
 
 type queueEntry struct {
 	id         string
-	conn       *net.TCPConn
+	conn       relay.Stream
 	peerIP     netip.Addr
 	peerPort   int
 	acceptedAt time.Time
@@ -301,6 +339,59 @@ type queueEntry struct {
 	rule       *Rule
 	timer      *time.Timer
 	removed    bool
+	waiter     *waitState
+}
+
+// waitState carries the domain business handler's wait for session READY or a
+// terminal failure code.
+type waitState struct {
+	ch              chan string
+	once            sync.Once
+	mu              sync.Mutex
+	cancel          func(code string)
+	cancelRequested bool
+}
+
+func newWaitState() *waitState {
+	return &waitState{ch: make(chan string, 1)}
+}
+
+func (w *waitState) finish(code string) {
+	if w == nil {
+		return
+	}
+	w.once.Do(func() {
+		if code == "" {
+			code = "IO_ERROR"
+		}
+		w.ch <- code
+	})
+}
+
+func (w *waitState) setCancel(fn func(code string)) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.cancel = fn
+	requested := w.cancelRequested
+	w.mu.Unlock()
+	if requested && fn != nil {
+		go fn("CANCELED")
+	}
+}
+
+func (w *waitState) requestCancel() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.cancelRequested = true
+	fn := w.cancel
+	w.mu.Unlock()
+	if fn != nil {
+		fn("CANCELED")
+	}
 }
 
 // Session is one public connection / tunnel session.
@@ -311,8 +402,9 @@ type Session struct {
 	control           Control
 	peerIP            netip.Addr
 	peerPort          int
-	public            *net.TCPConn
+	public            relay.Stream
 	data              *tls.Conn
+	waiter            *waitState
 	state             SessionState
 	acceptedAt        time.Time
 	bindAt            time.Time
@@ -334,7 +426,7 @@ type finalizeAction struct {
 	code       string
 	sendCancel bool
 	durationMs int64
-	pub        *net.TCPConn
+	pub        relay.Stream
 	data       *tls.Conn
 }
 
@@ -375,7 +467,17 @@ func (m *Manager) allowConnection(rule *Rule, ip netip.Addr) (bool, string) {
 	if h == nil || rule == nil {
 		return true, ""
 	}
-	allowed, code := h.AllowConnection(rule.deviceID, rule.ruleID, rule.remotePort, ip)
+	var allowed bool
+	var code string
+	if rule.domain {
+		if dh, ok := h.(DomainAdmissionHook); ok {
+			allowed, code = dh.AllowDomainConnection(rule.deviceID, rule.ruleID)
+		} else {
+			allowed = true
+		}
+	} else {
+		allowed, code = h.AllowConnection(rule.deviceID, rule.ruleID, rule.remotePort, ip)
+	}
 	if allowed {
 		return true, ""
 	}
@@ -455,6 +557,11 @@ func (m *Manager) RegisterRule(p RuleParams) *Rule {
 		allowed:     append([]netip.Prefix(nil), p.AllowedSources...),
 		maxSessions: p.MaxSessions,
 		idleTimeout: time.Duration(p.IdleTimeoutSec) * time.Second,
+		domain:      p.Domain,
+		serviceType: p.ServiceType,
+		label:       p.Label,
+		fullHost:    p.FullHost,
+		tlsName:     p.TLSName,
 	}
 	cid := p.Control.ControlID()
 	if _, ok := m.buckets[cid]; !ok {
@@ -547,7 +654,7 @@ func randomTicket() (string, error) {
 
 // reserveLocked atomically reserves session and pending quota and creates a
 // pending session. Caller must have verified canReserveLocked.
-func (m *Manager) reserveLocked(rule *Rule, peerIP netip.Addr, peerPort int, conn *net.TCPConn, acceptedAt, now time.Time) *Session {
+func (m *Manager) reserveLocked(rule *Rule, peerIP netip.Addr, peerPort int, conn relay.Stream, acceptedAt, now time.Time, waiter *waitState) *Session {
 	var id, ticket string
 	for {
 		var err error
@@ -572,12 +679,19 @@ func (m *Manager) reserveLocked(rule *Rule, peerIP netip.Addr, peerPort int, con
 		peerIP:       peerIP,
 		peerPort:     peerPort,
 		public:       conn,
+		waiter:       waiter,
 		state:        StatePending,
 		acceptedAt:   acceptedAt,
 		deadline:     acceptedAt.Add(m.opts.PairTimeout),
 		holdsPending: true,
 		ctx:          ctx,
 		cancel:       cancel,
+	}
+	if waiter != nil {
+		sess := s
+		waiter.setCancel(func(code string) {
+			m.finalizeSession(sess, code, true)
+		})
 	}
 	m.sessions[id] = s
 	ds := m.statsLocked(rule.control.ControlID())
@@ -595,16 +709,50 @@ func (m *Manager) reserveLocked(rule *Rule, peerIP netip.Addr, peerPort int, con
 // HandleAccept handles one accepted public TCP connection for rule. It either
 // rejects the connection (ACL, quota, queue full), queues it, or reserves a
 // pending session and sends OPEN. It never blocks on network I/O.
-func (m *Manager) HandleAccept(rule *Rule, conn *net.TCPConn, remote netip.AddrPort, acceptedAt time.Time) {
+func (m *Manager) HandleAccept(rule *Rule, conn relay.Stream, remote netip.AddrPort, acceptedAt time.Time) {
+	m.accept(rule, conn, remote, acceptedAt, nil)
+}
+
+// AcceptAndWait admits a domain business stream and waits until the session is
+// READY or fails. On success the relay owns conn and runs until the session
+// ends; the caller keeps the paired business endpoint.
+func (m *Manager) AcceptAndWait(ctx context.Context, rule *Rule, conn relay.Stream, remote netip.AddrPort, acceptedAt time.Time) (string, bool) {
+	waiter := newWaitState()
+	m.accept(rule, conn, remote, acceptedAt, waiter)
+	select {
+	case code := <-waiter.ch:
+		return code, code == "READY"
+	case <-ctx.Done():
+		waiter.requestCancel()
+		select {
+		case code := <-waiter.ch:
+			return code, false
+		case <-time.After(200 * time.Millisecond):
+			return "CANCELED", false
+		}
+	}
+}
+
+func (m *Manager) accept(rule *Rule, conn relay.Stream, remote netip.AddrPort, acceptedAt time.Time, waiter *waitState) {
 	if rule == nil || conn == nil {
 		if conn != nil {
 			_ = conn.Close()
+		}
+		if waiter != nil {
+			waiter.finish("INTERNAL_ERROR")
 		}
 		return
 	}
 	ip := remote.Addr().Unmap()
 	port := int(remote.Port())
-	if !ip.Is4() || ip.Is4In6() || !rule.ACLAllows(ip) {
+	if rule.domain {
+		if !ip.Is4() || ip.Is4In6() {
+			ip = netip.AddrFrom4([4]byte{127, 0, 0, 1})
+		}
+		if port < 1 || port > 65535 {
+			port = 1
+		}
+	} else if !ip.Is4() || ip.Is4In6() || !rule.ACLAllows(ip) {
 		m.mu.Lock()
 		if rule.Alive() {
 			ds := m.statsLocked(rule.control.ControlID())
@@ -612,6 +760,9 @@ func (m *Manager) HandleAccept(rule *Rule, conn *net.TCPConn, remote netip.AddrP
 		}
 		m.mu.Unlock()
 		_ = conn.Close()
+		if waiter != nil {
+			waiter.finish("ACL_DENIED")
+		}
 		m.log.Info("rule_acl_deny",
 			"event", "rule_acl_deny", "deviceId", rule.deviceID, "ruleId", rule.ruleID,
 			"gen", rule.gen, "peerIp", ip.String(), "peerPort", port, "code", "ACL_DENIED")
@@ -619,6 +770,9 @@ func (m *Manager) HandleAccept(rule *Rule, conn *net.TCPConn, remote netip.AddrP
 	}
 	if allowed, code := m.allowConnection(rule, ip); !allowed {
 		_ = conn.Close()
+		if waiter != nil {
+			waiter.finish(code)
+		}
 		m.log.Info("admission_rejected",
 			"event", "admission_rejected", "deviceId", rule.deviceID, "ruleId", rule.ruleID,
 			"gen", rule.gen, "peerIp", ip.String(), "peerPort", port, "code", code)
@@ -634,6 +788,9 @@ func (m *Manager) HandleAccept(rule *Rule, conn *net.TCPConn, remote netip.AddrP
 	if m.stopped || !rule.Alive() || !rule.control.AdmissionAllowed() || !now.Before(deadline) {
 		m.mu.Unlock()
 		_ = conn.Close()
+		if waiter != nil {
+			waiter.finish("DEVICE_UNAVAILABLE")
+		}
 		m.log.Info("admission_rejected",
 			"event", "admission_rejected", "deviceId", rule.deviceID, "ruleId", rule.ruleID,
 			"gen", rule.gen, "code", "DEVICE_UNAVAILABLE")
@@ -644,15 +801,21 @@ func (m *Manager) HandleAccept(rule *Rule, conn *net.TCPConn, remote netip.AddrP
 	if !rule.Alive() || !rule.control.AdmissionAllowed() || !now.Before(deadline) {
 		m.mu.Unlock()
 		_ = conn.Close()
+		if waiter != nil {
+			waiter.finish("DEVICE_UNAVAILABLE")
+		}
 		return
 	}
 	ds := m.statsLocked(rule.control.ControlID())
 	if m.canReserveLocked(rule, now) {
-		s := m.reserveLocked(rule, ip, port, conn, acceptedAt, now)
+		s := m.reserveLocked(rule, ip, port, conn, acceptedAt, now, waiter)
 		if s == nil {
 			ds.quotaDrops++
 			m.mu.Unlock()
 			_ = conn.Close()
+			if waiter != nil {
+				waiter.finish("QUOTA_EXCEEDED")
+			}
 			m.log.Error("session_reserve_failed", "event", "session_reserve_failed",
 				"deviceId", rule.deviceID, "ruleId", rule.ruleID, "code", "INTERNAL_ERROR")
 			return
@@ -701,6 +864,9 @@ func (m *Manager) HandleAccept(rule *Rule, conn *net.TCPConn, remote netip.AddrP
 				ds.quotaDrops++
 				m.mu.Unlock()
 				_ = conn.Close()
+				if waiter != nil {
+					waiter.finish("INTERNAL_ERROR")
+				}
 				return
 			}
 			timeout := time.Duration(nl.QueueTimeoutMs) * time.Millisecond
@@ -717,6 +883,7 @@ func (m *Manager) HandleAccept(rule *Rule, conn *net.TCPConn, remote netip.AddrP
 				deadline:   deadline,
 				expireAt:   expireAt,
 				rule:       rule,
+				waiter:     waiter,
 			}
 			rule.queue = append(rule.queue, e)
 			ds.queued++
@@ -725,6 +892,12 @@ func (m *Manager) HandleAccept(rule *Rule, conn *net.TCPConn, remote netip.AddrP
 				wait = time.Millisecond
 			}
 			e.timer = time.AfterFunc(wait, func() { m.onQueueTimeout(e) })
+			if waiter != nil {
+				entry := e
+				waiter.setCancel(func(code string) {
+					go m.cancelQueueEntry(entry, code)
+				})
+			}
 			position := len(rule.queue)
 			m.mu.Unlock()
 			m.log.Info("session_queued",
@@ -741,8 +914,52 @@ func (m *Manager) HandleAccept(rule *Rule, conn *net.TCPConn, remote netip.AddrP
 	}
 	m.mu.Unlock()
 	_ = conn.Close()
+	if waiter != nil {
+		waiter.finish(code)
+	}
 	m.log.Info("session_reject", "event", "session_reject", "deviceId", rule.deviceID,
 		"ruleId", rule.ruleID, "gen", rule.gen, "code", code)
+}
+
+func (m *Manager) cancelQueueEntry(e *queueEntry, code string) {
+	if e == nil {
+		return
+	}
+	m.mu.Lock()
+	if e.removed || e.rule == nil {
+		m.mu.Unlock()
+		return
+	}
+	r := e.rule
+	idx := -1
+	for i, q := range r.queue {
+		if q == e {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		m.mu.Unlock()
+		return
+	}
+	e.removed = true
+	r.queue = append(r.queue[:idx], r.queue[idx+1:]...)
+	if e.timer != nil {
+		e.timer.Stop()
+	}
+	now := m.now()
+	if ds := m.stats[r.control.ControlID()]; ds != nil {
+		ds.queued--
+	}
+	m.appendHistoryLocked(queueHistoryEntry(e, r, "queued", code, now))
+	m.mu.Unlock()
+	_ = e.conn.Close()
+	if e.waiter != nil {
+		e.waiter.finish(code)
+	}
+	m.log.Info("session_queue_canceled", "event", "session_queue_canceled",
+		"deviceId", r.deviceID, "ruleId", r.ruleID, "gen", r.gen,
+		"queueId", e.id, "code", code)
 }
 
 // finalizeLocked removes a session from the table, releases its quotas exactly
@@ -802,6 +1019,9 @@ func (m *Manager) finalizeLocked(s *Session, code string, wantCancel bool, now t
 		}
 	}
 	s.state = StateClosed
+	if s.waiter != nil {
+		s.waiter.finish(code)
+	}
 	act := finalizeAction{
 		session:    s,
 		code:       code,
@@ -831,7 +1051,15 @@ func (m *Manager) runActions(actions []finalizeAction) {
 			s.cancel()
 		}
 		if a.pub != nil {
-			_ = a.pub.Close()
+			if a.code == "OK" {
+				if gc, ok := a.pub.(interface{ CloseGraceful() error }); ok {
+					_ = gc.CloseGraceful()
+				} else {
+					_ = a.pub.Close()
+				}
+			} else {
+				_ = a.pub.Close()
+			}
 		}
 		closeTLSConn(a.data)
 		if a.sendCancel {
@@ -920,6 +1148,9 @@ func (m *Manager) onQueueTimeout(e *queueEntry) {
 	m.appendHistoryLocked(queueHistoryEntry(e, r, "queued", "QUEUE_TIMEOUT", now))
 	m.mu.Unlock()
 	_ = e.conn.Close()
+	if e.waiter != nil {
+		e.waiter.finish("QUEUE_TIMEOUT")
+	}
 	m.log.Info("session_queue_timeout",
 		"event", "session_queue_timeout", "deviceId", r.deviceID, "ruleId", r.ruleID,
 		"gen", r.gen, "peerIp", e.peerIP.String(), "peerPort", e.peerPort,
@@ -964,6 +1195,9 @@ func (m *Manager) drainLocked(now time.Time) {
 				}
 				m.appendHistoryLocked(queueHistoryEntry(head, r, "queued", "QUEUE_TIMEOUT", now))
 				_ = head.conn.Close()
+				if head.waiter != nil {
+					head.waiter.finish("QUEUE_TIMEOUT")
+				}
 				m.log.Info("session_queue_timeout",
 					"event", "session_queue_timeout", "deviceId", r.deviceID, "ruleId", r.ruleID,
 					"gen", r.gen, "peerIp", head.peerIP.String(), "peerPort", head.peerPort,
@@ -982,6 +1216,9 @@ func (m *Manager) drainLocked(now time.Time) {
 				}
 				m.appendHistoryLocked(queueHistoryEntry(head, r, "queued", code, now))
 				_ = head.conn.Close()
+				if head.waiter != nil {
+					head.waiter.finish(code)
+				}
 				m.log.Info("session_reject",
 					"event", "session_reject", "deviceId", r.deviceID, "ruleId", r.ruleID,
 					"gen", r.gen, "peerIp", head.peerIP.String(), "code", code, "queued", true)
@@ -999,10 +1236,13 @@ func (m *Manager) drainLocked(now time.Time) {
 			}
 			ds := m.statsLocked(r.control.ControlID())
 			ds.queued--
-			s := m.reserveLocked(r, head.peerIP, head.peerPort, head.conn, head.acceptedAt, now)
+			s := m.reserveLocked(r, head.peerIP, head.peerPort, head.conn, head.acceptedAt, now, head.waiter)
 			if s == nil {
 				ds.quotaDrops++
 				_ = head.conn.Close()
+				if head.waiter != nil {
+					head.waiter.finish("QUOTA_EXCEEDED")
+				}
 				progressed = true
 				break
 			}
@@ -1250,6 +1490,9 @@ func (m *Manager) HandleBind(b *protocol.Bind, conn *tls.Conn) {
 	rule := s.rule
 	durationMs := now.Sub(s.acceptedAt).Milliseconds()
 	acceptedAt := s.acceptedAt
+	if s.waiter != nil {
+		s.waiter.finish("READY")
+	}
 	m.mu.Unlock()
 
 	// Clear handshake deadlines before relaying.
@@ -1325,7 +1568,7 @@ func (m *Manager) RemoveRule(rule *Rule, code string) {
 	m.drain()
 }
 
-func (m *Manager) removeRuleLocked(rule *Rule, code string, now time.Time) ([]finalizeAction, []*net.TCPConn) {
+func (m *Manager) removeRuleLocked(rule *Rule, code string, now time.Time) ([]finalizeAction, []relay.Stream) {
 	if rule.closed {
 		return nil, nil
 	}
@@ -1333,7 +1576,7 @@ func (m *Manager) removeRuleLocked(rule *Rule, code string, now time.Time) ([]fi
 	rule.closedAtomic.Store(true)
 	delete(m.rules, rule)
 	m.removeFromRRLocked(rule)
-	var conns []*net.TCPConn
+	var conns []relay.Stream
 	ds := m.stats[rule.control.ControlID()]
 	for _, e := range rule.queue {
 		if e.removed {
@@ -1345,6 +1588,9 @@ func (m *Manager) removeRuleLocked(rule *Rule, code string, now time.Time) ([]fi
 		}
 		if ds != nil {
 			ds.queued--
+		}
+		if e.waiter != nil {
+			e.waiter.finish(code)
 		}
 		conns = append(conns, e.conn)
 	}
@@ -1386,7 +1632,7 @@ func (m *Manager) RemoveByControl(controlID, code string) {
 	now := m.now()
 	m.mu.Lock()
 	var actions []finalizeAction
-	var conns []*net.TCPConn
+	var conns []relay.Stream
 	var rules []*Rule
 	for r := range m.rules {
 		if r.control.ControlID() == controlID {
@@ -1420,7 +1666,7 @@ func (m *Manager) RemoveByControl(controlID, code string) {
 // for a control generation, e.g. when heartbeats pause dispatch.
 func (m *Manager) DropQueuesByControl(controlID, code string) {
 	m.mu.Lock()
-	var conns []*net.TCPConn
+	var conns []relay.Stream
 	dropped := 0
 	ds := m.stats[controlID]
 	for r := range m.rules {
@@ -1437,6 +1683,9 @@ func (m *Manager) DropQueuesByControl(controlID, code string) {
 			}
 			if ds != nil {
 				ds.queued--
+			}
+			if e.waiter != nil {
+				e.waiter.finish(code)
 			}
 			conns = append(conns, e.conn)
 			dropped++
@@ -1489,7 +1738,7 @@ func (m *Manager) CancelQueuedAndPending(code string) {
 	now := m.now()
 	m.mu.Lock()
 	var actions []finalizeAction
-	var conns []*net.TCPConn
+	var conns []relay.Stream
 	dsByControl := m.stats
 	for r := range m.rules {
 		for _, e := range r.queue {
@@ -1502,6 +1751,9 @@ func (m *Manager) CancelQueuedAndPending(code string) {
 			}
 			if ds := dsByControl[r.control.ControlID()]; ds != nil {
 				ds.queued--
+			}
+			if e.waiter != nil {
+				e.waiter.finish(code)
 			}
 			conns = append(conns, e.conn)
 		}
@@ -1541,6 +1793,9 @@ func (m *Manager) CancelAll(code string) {
 				}
 				if ds := m.stats[r.control.ControlID()]; ds != nil {
 					ds.queued--
+				}
+				if e.waiter != nil {
+					e.waiter.finish(code)
 				}
 			}
 		}
@@ -1712,6 +1967,9 @@ func (m *Manager) removeQueueEntryLocked(r *Rule, idx int, code string, now time
 		ds.queued--
 	}
 	m.appendHistoryLocked(queueHistoryEntry(e, r, "queued", code, now))
+	if e.waiter != nil {
+		e.waiter.finish(code)
+	}
 	return e
 }
 
@@ -1776,7 +2034,7 @@ func (m *Manager) DisconnectDevice(deviceID, code string) []string {
 	now := m.now()
 	m.mu.Lock()
 	var actions []finalizeAction
-	var conns []*net.TCPConn
+	var conns []relay.Stream
 	var closed []string
 	for r := range m.rules {
 		if r.deviceID != deviceID {

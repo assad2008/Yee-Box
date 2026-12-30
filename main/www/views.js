@@ -437,29 +437,27 @@ export async function tunnelServer(ctx) {
   let status = null;
 
   const enChk = h('input', { type: 'checkbox' });
-  const hostIn = h('input', { type: 'text', placeholder: 'tunnel.example.com', maxlength: '253' });
-  const portIn = h('input', { type: 'number', min: '1', max: '65535', value: '7443' });
-  const tlsIn = h('input', { type: 'text', placeholder: '留空默认使用服务器地址；IP 接入时必填证书 DNS 名', maxlength: '253' });
-  const devIn = h('input', { type: 'text', placeholder: 'box-01', maxlength: '32' });
-  const tokenIn = h('input', { type: 'password', maxlength: '43', autocomplete: 'off', placeholder: '更换节点/身份时必填；已保存时留空表示沿用' });
+  const tokenIn = h('input', { type: 'password', maxlength: '43', autocomplete: 'off', placeholder: '粘贴 Go 管理端生成的设备令牌（43 个字符）' });
   const clearTokenChk = h('input', { type: 'checkbox' });
   const maxSessIn = h('input', { type: 'number', min: '1', max: String(ctx.status?.capabilities?.maxSessions || 4), value: '4' });
-  const extraIn = h('textarea', { placeholder: '额外授权目标网段，每行一个 CIDR（最多 4 段）' });
+  const extraIn = h('textarea', { placeholder: '额外授权跨网段内网目标，每行一个私网 CIDR（最多 4 段；同网段默认允许）' });
   const msgBox = h('div');
   const statusBox = h('div');
   const testBox = h('div');
 
+  tokenIn.addEventListener('input', () => {
+    if (tokenIn.value.trim() && !(loaded && loaded.tokenSet) && !clearTokenChk.checked) enChk.checked = true;
+  });
+
   function formData() {
+    const newToken = tokenIn.value.trim();
+    const firstBind = !!(newToken && !(loaded && loaded.tokenSet));
     const body = {
-      enabled: enChk.checked,
-      host: hostIn.value.trim(),
-      port: parseInt(portIn.value, 10) || 7443,
-      tlsServerName: tlsIn.value.trim(),
-      deviceId: devIn.value.trim(),
+      enabled: clearTokenChk.checked ? false : (firstBind ? true : enChk.checked),
       maxSessions: parseInt(maxSessIn.value, 10) || 1,
       extraTargetCidrs: extraIn.value.split('\n').map(s => s.trim()).filter(Boolean),
     };
-    if (tokenIn.value.trim()) body.deviceToken = tokenIn.value.trim();
+    if (newToken) body.deviceToken = newToken;
     else if (clearTokenChk.checked) body.deviceToken = null;
     return body;
   }
@@ -467,25 +465,18 @@ export async function tunnelServer(ctx) {
   function loadForm(data) {
     loaded = JSON.parse(JSON.stringify(data || {}));
     enChk.checked = !!data.enabled;
-    hostIn.value = data.host || '';
-    portIn.value = data.port || 7443;
-    tlsIn.value = data.tlsServerName || '';
-    devIn.value = data.deviceId || '';
     maxSessIn.value = data.maxSessions || (ctx.status?.capabilities?.maxSessions || 4);
     extraIn.value = (data.extraTargetCidrs || []).join('\n');
     tokenIn.value = '';
     clearTokenChk.checked = false;
   }
 
-  function identityChanged() {
-    if (!loaded) return true;
-    const b = formData();
-    return (b.host || '') !== (loaded.host || '') ||
-      b.port !== (loaded.port || 7443) ||
-      (b.tlsServerName || '') !== (loaded.tlsServerName || '') ||
-      (b.deviceId || '') !== (loaded.deviceId || '') ||
-      JSON.stringify(b.extraTargetCidrs) !== JSON.stringify(loaded.extraTargetCidrs || []) ||
-      (b.deviceToken !== undefined && b.deviceToken !== null) || clearTokenChk.checked;
+  function connectionStateText() {
+    if (!status) return '未知';
+    if (status.lastCode === 'AUTH_FAILED') return '认证失败';
+    if (status.state === 'online' || status.state === 'syncing') return '已连接';
+    if (status.state === 'disabled') return '未启用';
+    return status.state;
   }
 
   const renderStatus = async () => {
@@ -493,48 +484,57 @@ export async function tunnelServer(ctx) {
     if (!sr.ok) { clear(statusBox); statusBox.append(errorBox(sr)); return; }
     latestRev = sr.revision;
     if (!loaded) { loadForm(sr.data); loadedRev = sr.revision; }
+    else { loaded = sr.data; }
     status = st.ok ? st.data : null;
+    hostVal.textContent = `${sr.data.host}:${sr.data.port}`;
+    tlsVal.textContent = sr.data.tlsServerName;
+    deviceIdVal.textContent = sr.data.deviceId || '待生成';
     clear(statusBox);
-    if (status) {
-      const lim = status.effectiveLimits;
-      statusBox.append(h('div', { class: 'card' },
-        cardHead(h('span', { class: 'card-head-title' }, h('h2', null, '隧道状态'), badge(status.state, tunnelStateTone(status.state))), [
-          h('button', { class: 'sm', onClick: async () => {
-            const online = status && (status.state === 'online' || status.state === 'syncing');
-            if (online) {
-              const active = status.activeSessions || 0;
-              const pending = status.pendingSessions || 0;
-              const msg = (active + pending) > 0
-                ? `当前穿透在线（活动会话 ${active}，待配对 ${pending}）。手动重连会中断全部会话并立即重新拨号，是否继续？`
-                : '当前穿透控制连接将断开并立即重新拨号，是否继续？';
-              if (!window.confirm(msg)) return;
-            }
-            const r = await api('POST', '/tunnel/reconnect', { body: {}, csrf: true });
-            if (!r.ok) toast(errText(r), 'bad');
-            else toast((r.data && r.data.message) || '已请求重连', r.data && r.data.triggered === false ? 'warn' : 'ok');
-            renderStatus();
-          } }, '重连'),
-          status.networkReviewRequired ? h('button', { class: 'sm primary', onClick: async () => {
-            const rev = latestRev;
-            const c = await confirmOrToast('tunnel_confirm_network', '确认当前网络、目标与来源无误并恢复穿透？未复核前设备不会转发任何外部请求。');
-            if (!c) return;
-            const r = await api('POST', '/tunnel/confirm-network', { body: {}, csrf: true, ifMatch: rev, confirm: c.token });
-            if (!r.ok) toast(errText(r), 'bad'); else toast('已绑定当前网络并恢复穿透', 'ok');
-            renderStatus();
-          } }, '复核当前网络') : null,
-        ]),
-        status.networkReviewRequired ? h('div', { class: 'banner warn', style: 'margin-top:0' }, '网络档案或网段已变化，穿透已暂停。请核对当前网络、目标与来源后点击「复核当前网络」。') : null,
-        kvList([
-          ['最近错误', mono(status.lastCode)],
-          ['最近连接时间', fmtTime(status.lastConnectedAt)],
-          ['心跳 RTT', status.heartbeatRttMs === null || status.heartbeatRttMs === undefined ? '—' : mono(`${status.heartbeatRttMs} ms`)],
-          ['重试倒计时', status.retryInSec ? `${status.retryInSec} 秒` : '—'],
-          ['配置版本 desired / acked', mono(`${status.desiredRev} / ${status.ackedRev}`)],
-          ['有效规则', `${status.activeRules} 条`],
-          ['活动 / 待配对会话', mono(`${status.activeSessions} / ${status.pendingSessions}`)],
-          ['协商上限', lim ? `规则 ${lim.maxRules} · 会话 ${lim.maxSessions} · 并发 ${lim.maxPending} · 限速 ${lim.bandwidthKbps || '不限'} · 队列 ${lim.maxQueued}/${lim.queueTimeoutMs}ms` : '尚未认证'],
-        ])));
-    }
+    const saved = !!(sr.data && sr.data.tokenSet);
+    const stateText = connectionStateText();
+    const stateTone = stateText === '已连接' ? 'ok' : (stateText === '认证失败' ? 'bad' : (stateText === '已保存' ? '' : 'warn'));
+    const lim = status && status.effectiveLimits;
+    statusBox.append(h('div', { class: 'card' },
+      cardHead(h('span', { class: 'card-head-title' }, h('h2', null, '隧道状态')), [
+        badge(saved ? '已保存令牌' : '未保存令牌', saved ? 'ok' : 'warn'),
+        badge(stateText, stateTone),
+      ]),
+      kvList([
+        ['接入地址', mono(`${sr.data.host}:${sr.data.port}`)],
+        ['TLS 证书校验名', mono(sr.data.tlsServerName)],
+        ['设备 ID（只读）', sr.data.deviceId ? mono(sr.data.deviceId) : '待生成'],
+        ['最近错误', status && status.lastCode ? mono(status.lastCode) : '—'],
+        ['最近连接时间', status ? fmtTime(status.lastConnectedAt) : '—'],
+        ['心跳 RTT', status && status.heartbeatRttMs !== null && status.heartbeatRttMs !== undefined ? mono(`${status.heartbeatRttMs} ms`) : '—'],
+        ['有效规则', status ? `${status.activeRules} 条` : '—'],
+        ['活动 / 待配对会话', status ? mono(`${status.activeSessions} / ${status.pendingSessions}`) : '—'],
+        ['协商上限', lim ? `规则 ${lim.maxRules} · 会话 ${lim.maxSessions} · 并发 ${lim.maxPending} · 限速 ${lim.bandwidthKbps || '不限'} · 队列 ${lim.maxQueued}/${lim.queueTimeoutMs}ms` : '尚未认证'],
+      ]),
+      h('div', { class: 'actions' },
+        h('button', { class: 'sm', onClick: async () => {
+          const online = status && (status.state === 'online' || status.state === 'syncing');
+          if (online) {
+            const active = status.activeSessions || 0;
+            const pending = status.pendingSessions || 0;
+            const msg = (active + pending) > 0
+              ? `当前穿透在线（活动会话 ${active}，待配对 ${pending}）。手动重连会中断全部会话并立即重新拨号，是否继续？`
+              : '当前穿透控制连接将断开并立即重新拨号，是否继续？';
+            if (!window.confirm(msg)) return;
+          }
+          const r = await api('POST', '/tunnel/reconnect', { body: {}, csrf: true });
+          if (!r.ok) toast(errText(r), 'bad');
+          else toast((r.data && r.data.message) || '已请求重连', r.data && r.data.triggered === false ? 'warn' : 'ok');
+          renderStatus();
+        } }, '重连'),
+        status && status.networkReviewRequired ? h('button', { class: 'sm primary', onClick: async () => {
+          const rev = latestRev;
+          const c = await confirmOrToast('tunnel_confirm_network', '确认当前网络、目标无误并恢复穿透？未复核前设备不会转发任何外部请求。');
+          if (!c) return;
+          const r = await api('POST', '/tunnel/confirm-network', { body: {}, csrf: true, ifMatch: rev, confirm: c.token });
+          if (!r.ok) toast(errText(r), 'bad'); else toast('已绑定当前网络并恢复穿透', 'ok');
+          renderStatus();
+        } }, '复核当前网络') : null),
+      status && status.networkReviewRequired ? h('div', { class: 'banner warn', style: 'margin-top:0' }, '网络档案或网段已变化，穿透已暂停。请核对当前网络与目标后点击「复核当前网络」。') : null));
   };
 
   async function testServer() {
@@ -562,63 +562,61 @@ export async function tunnelServer(ctx) {
       d.limits ? h('div', { class: 'sub-panel' },
         h('div', { class: 'sub-panel-title' }, '节点返回配额'),
         kvList([
-          ['端口池', mono((d.limits.portRanges || []).map(x => `${x[0]}-${x[1]}`).join(', ') || '—')],
-          ['授权来源', mono((d.limits.sourceCidrs || []).join(', ') || '—')],
           ['规则 / 会话 / 并发', mono(`${d.limits.maxRules} / ${d.limits.maxSessions} / ${d.limits.maxPending}`)],
           ['限速 / 队列', `${d.limits.bandwidthKbps || '不限'} kbps · 排队 ${d.limits.maxQueued} · 超时 ${d.limits.queueTimeoutMs} ms`],
         ])) : null));
   }
 
+  const hostVal = h('div', { class: 'mono' }, 'link.pubapp.dev:7443');
+  const tlsVal = h('div', { class: 'mono' }, 'link.pubapp.dev');
+  const deviceIdVal = h('div', { class: 'mono' }, '待生成');
+
   const formCard = h('div', { class: 'card' },
-    cardHead('服务器配置', null, '修改接入节点、身份、令牌或额外授权网段需要管理员二次确认'),
+    cardHead('设备接入', null, '接入地址与 TLS 证书校验名固定，只需填写 Go 管理端生成的一次性设备令牌'),
     h('div', { class: 'switch-row' },
       h('label', { class: 'check' }, enChk, '启用内网穿透（总开关）'),
       h('span', { class: 'small muted' }, '关闭后将断开控制连接并停用转发')),
     h('div', { class: 'form-grid' },
-      h('div', { class: 'form-section' }, '节点与身份鉴权'),
-      h('div', null, h('label', null, '服务器地址（域名或 IPv4）'), hostIn),
-      h('div', null, h('label', null, '接入端口'), portIn),
-      h('div', null, h('label', null, 'TLS 证书域名'), tlsIn),
-      h('div', null, h('label', null, '设备 ID'), devIn),
-      h('div', { class: 'full' }, h('label', null, '设备令牌（只写）'), tokenIn),
-      h('div', { class: 'full' }, h('label', { class: 'check', style: 'margin-top:4px' }, clearTokenChk, '清除已保存令牌（仅停用穿透时生效）')),
-      h('div', { class: 'form-section' }, '并发与授权网段'),
-      h('div', null, h('label', null, '最大并发会话'), maxSessIn),
-      h('div', { class: 'full' }, h('label', null, '额外授权目标网段'), extraIn)),
+      h('div', { class: 'form-section' }, '固定接入参数（只读）'),
+      h('div', null, h('label', null, '接入地址'), hostVal),
+      h('div', null, h('label', null, 'TLS 证书校验名 / SNI'), tlsVal),
+      h('div', null, h('label', null, '设备 ID（自动生成）'), deviceIdVal),
+      h('div', { class: 'full' }, h('label', null, '设备令牌（只写，已保存时留空沿用）'), tokenIn),
+      h('div', { class: 'full' }, h('label', { class: 'check', style: 'margin-top:4px' }, clearTokenChk, '清除已保存令牌（同时停用穿透）')),
+      h('details', { class: 'full', style: 'margin-top:10px' },
+        h('summary', null, '高级选项（并发与跨网段目标）'),
+        h('div', { class: 'form-grid', style: 'margin-top:10px' },
+          h('div', null, h('label', null, '最大并发会话'), maxSessIn),
+          h('div', { class: 'full' }, h('label', null, '额外授权跨网段目标网段'), extraIn)))),
     msgBox,
     h('div', { class: 'actions' },
       h('button', { class: 'primary', onClick: async () => {
         clear(msgBox);
         const body = formData();
-        const needConfirm = identityChanged();
-        const rev = loadedRev;
-        let confirmToken = null;
-        if (needConfirm) {
-          const c = await confirmOrToast('tunnel_identity', '更换中转节点、身份、令牌或额外授权网段需要管理员确认。');
-          if (!c) return;
-          confirmToken = c.token;
+        if (!body.deviceToken && !(loaded && loaded.tokenSet) && !clearTokenChk.checked) {
+          msgBox.append(warnBanner('请先粘贴设备令牌'));
+          return;
         }
-        const r = await api('PUT', '/tunnel/server', { body, csrf: true, ifMatch: rev, confirm: confirmToken });
-        tokenIn.value = '';
+        const rev = loadedRev;
+        const r = await api('PUT', '/tunnel/server', { body, csrf: true, ifMatch: rev });
         if (!r.ok) { msgBox.append(errorBox(r)); return; }
-        msgBox.append(h('div', { class: 'banner ok' }, '服务器配置已保存。'));
+        tokenIn.value = '';
+        msgBox.append(h('div', { class: 'banner ok' }, r.data && r.data.enabled ? '已保存并开始连接。' : '服务器配置已保存。'));
         loadForm(r.data);
         loadedRev = r.revision;
         latestRev = r.revision;
         ctx.refreshChrome();
         renderStatus();
-      } }, '保存配置'),
-      h('button', { onClick: testServer }, '测试服务器'),
+      } }, '保存并连接'),
+      h('button', { onClick: testServer }, '测试连接'),
       h('button', { class: 'ghost', onClick: async () => { const r = await api('GET', '/tunnel/server'); if (r.ok) { loadForm(r.data); loadedRev = r.revision; clear(msgBox); clear(testBox); } } }, '取消修改')));
 
   const sideCol = h('div', { class: 'list', style: 'gap:14px' }, statusBox, testBox);
   wrap.append(
-    pageHead('穿透服务器', '配置中转节点连接参数、查看实时控制状态并执行在线探测'),
+    pageHead('设备接入', '在 Go 管理端添加设备并复制一次性令牌，粘贴后保存即可绑定并上线'),
     h('div', { class: 'grid-split' }, formCard, sideCol));
 
   await renderStatus();
-  const sr = await api('GET', '/tunnel/server');
-  if (sr.ok && !loaded) loadForm(sr.data);
   ctx.every(3000, renderStatus);
 }
 
@@ -626,74 +624,93 @@ export async function tunnelServer(ctx) {
 /* Tunnel rules                                                              */
 /* ------------------------------------------------------------------------- */
 
-function ruleForm(rule, isNew) {
-  const r = rule || { serviceType: 'tcp', enabled: false, allowedSources: [], maxSessions: 2, connectTimeoutMs: 5000, idleTimeoutSec: 60, bandwidthKbps: 0 };
-  const idIn = h('input', { type: 'text', value: r.id || '', disabled: !isNew, maxlength: '32', placeholder: 'lab-web' });
-  const nameIn = h('input', { type: 'text', value: r.name || '', maxlength: '48', placeholder: '实验室服务' });
-  const typeSel = h('select', null, [['tcp', '通用 TCP'], ['http', 'HTTP'], ['https', 'HTTPS 透传']].map(([v, l]) => h('option', { value: v, selected: r.serviceType === v }, l)));
-  const targetHostIn = h('input', { type: 'text', value: r.targetHost || '', placeholder: '192.168.10.58', maxlength: '253' });
-  const targetPortIn = h('input', { type: 'number', min: '1', max: '65535', value: String(r.targetPort || '') });
-  const remotePortIn = h('input', { type: 'number', min: '1024', max: '65535', value: String(r.remotePort || '') });
-  const pubHostIn = h('input', { type: 'text', value: r.publicHost || '', placeholder: '留空默认使用节点 host', maxlength: '253' });
-  const pubPortIn = h('input', { type: 'number', min: '1', max: '65535', value: r.publicPort ? String(r.publicPort) : '', placeholder: '留空默认使用公网端口' });
-  const aclIn = h('textarea', { placeholder: '每行一个 CIDR，例如 203.0.113.8/32（启用前必填）' });
-  aclIn.value = (r.allowedSources || []).join('\n');
-  const maxSessIn = h('input', { type: 'number', min: '1', max: '4', value: String(r.maxSessions || 2) });
+function ruleForm(rule, isNew, maxSessionsLimit) {
+  const limit = Math.max(1, parseInt(maxSessionsLimit, 10) || 1);
+  const r = rule || { serviceType: 'tcp', enabled: false, subdomain: '', maxSessions: null, connectTimeoutMs: 5000, idleTimeoutSec: 300, bandwidthKbps: 0 };
+  const nameIn = h('input', { type: 'text', value: r.name || '', maxlength: '48', placeholder: '留空自动生成' });
+  const typeSel = h('select', null, [['tcp', '通用 TCP 转接'], ['http', 'HTTP 回源'], ['https', 'HTTPS 回源']].map(([v, l]) => h('option', { value: v, selected: r.serviceType === v }, l)));
+  const targetHostIn = h('input', { type: 'text', value: r.targetHost || '', placeholder: '192.168.1.20 或 nas.home.example', maxlength: '253' });
+  const targetPortIn = h('input', { type: 'number', min: '1', max: '65535', value: String(r.targetPort || (r.serviceType === 'http' ? '80' : (r.serviceType === 'https' ? '443' : ''))) });
+  const subIn = h('input', { type: 'text', value: r.subdomain || '', maxlength: '63', placeholder: '例如 nas（留空自动分配）', class: 'mono' });
+  const previewBox = h('div', { class: 'small muted mono' });
+  const tlsNameIn = h('input', { type: 'text', value: r.tlsName || '', maxlength: '253', placeholder: '留空默认使用内网目标主机名' });
+  const maxSessIn = h('input', {
+    type: 'number', min: '1', max: String(limit),
+    value: isNew ? '' : (r.maxSessions != null ? String(r.maxSessions) : ''),
+    placeholder: `留空自动（1～${limit}）`,
+  });
   const connectIn = h('input', { type: 'number', min: '500', max: '8000', value: String(r.connectTimeoutMs || 5000) });
-  const idleIn = h('input', { type: 'number', min: '30', max: '86400', value: String(r.idleTimeoutSec || (r.serviceType === 'tcp' ? 300 : 60)) });
+  const idleIn = h('input', { type: 'number', min: '30', max: '86400', value: String(r.idleTimeoutSec || (r.serviceType === 'http' || r.serviceType === 'https' ? 60 : 300)) });
   const bwIn = h('input', { type: 'number', min: '0', max: '100000', value: String(r.bandwidthKbps || 0) });
   const enChk = h('input', { type: 'checkbox', checked: !!r.enabled });
   const errBox = h('div');
   let lastType = r.serviceType || 'tcp';
+  function normSub() { return subIn.value.trim().toLowerCase(); }
+  function updatePreview() {
+    const sub = normSub();
+    previewBox.textContent = sub ? `https://${sub}.link.pubapp.dev` : 'https://<自动分配>.link.pubapp.dev';
+  }
+  subIn.addEventListener('input', updatePreview);
+  updatePreview();
   function applyPreset(type) {
     if (lastType === type) return;
     const wasDefault = (targetPortIn.value === '' || (lastType === 'http' && targetPortIn.value === '80') || (lastType === 'https' && targetPortIn.value === '443'));
     if (type === 'http' && wasDefault) targetPortIn.value = '80';
     if (type === 'https' && wasDefault) targetPortIn.value = '443';
+    if ((type === 'http' || type === 'https') && (!idleIn.value || idleIn.value === '300')) idleIn.value = '60';
     lastType = type;
   }
-  typeSel.addEventListener('change', () => applyPreset(typeSel.value));
+  typeSel.addEventListener('change', () => { applyPreset(typeSel.value); });
+  const tlsRow = h('div', null, h('label', null, '证书校验名（HTTPS 回源）'), tlsNameIn);
+  function syncTlsRow() { tlsRow.classList.toggle('hide', typeSel.value !== 'https'); }
+  typeSel.addEventListener('change', syncTlsRow); syncTlsRow();
   const content = h('div', null,
     h('div', { class: 'form-grid' },
       h('div', { class: 'form-section' }, '基本信息'),
-      h('div', null, h('label', null, '规则 ID（创建后只读）'), idIn),
+      h('div', null, h('label', null, '规则 ID'), h('div', { class: 'mono muted' }, isNew ? '保存后自动生成' : rule.id)),
       h('div', null, h('label', null, '名称'), nameIn),
       h('div', null, h('label', null, '服务类型'), typeSel),
-      h('div', null, h('label', null, '启用状态'), h('label', { class: 'check' }, enChk, '保存后立即生效')),
-      h('div', { class: 'form-section' }, '端口映射'),
+      h('div', null, h('label', null, '启用状态'), h('label', { class: 'check' }, enChk, '保存并启用（同步成功后发布地址）')),
+      h('div', { class: 'form-section' }, '内网目标与访问地址'),
       h('div', null, h('label', null, '内网目标主机'), targetHostIn),
       h('div', null, h('label', null, '内网目标端口'), targetPortIn),
-      h('div', null, h('label', null, '公网监听端口 (remotePort)'), remotePortIn),
-      h('div', null, h('label', null, '公网访问域名（可选）'), pubHostIn),
-      h('div', null, h('label', null, '外层映射端口（可选）'), pubPortIn),
-      h('div', { class: 'form-section' }, '访问控制与限流'),
-      h('div', { class: 'full' }, h('label', null, '允许来源 ACL（每行一个 CIDR）'), aclIn),
-      h('div', null, h('label', null, '单规则最大并发'), maxSessIn),
-      h('div', null, h('label', null, '连接超时 (ms)'), connectIn),
-      h('div', null, h('label', null, '空闲超时 (秒)'), idleIn),
-      h('div', null, h('label', null, '限速 (kbps，0=不限)'), bwIn)),
-    h('div', { class: 'small muted', style: 'margin-top:10px' }, 'HTTP 明文目标可被节点读取；HTTPS 透传需要内网服务自己提供证书。保存前测试只做内网 TCP 探测。'),
+      h('div', { class: 'full' },
+        h('label', null, '子域名前缀'),
+        h('div', { class: 'row', style: 'gap:6px; align-items:center' },
+          h('span', { class: 'mono muted' }, 'https://'), subIn, h('span', { class: 'mono muted' }, '.link.pubapp.dev')),
+        previewBox,
+        h('div', { class: 'small muted' }, '1～63 位小写字母、数字或连字符，首尾必须为字母或数字；留空由 Go 自动分配并在首次发布后固定。')),
+      tlsRow),
+    h('details', { style: 'margin-top:10px' },
+      h('summary', null, '高级选项（并发、超时与限速）'),
+      h('div', { class: 'form-grid', style: 'margin-top:10px' },
+        h('div', null, h('label', null, `单规则最大并发（当前上限 ${limit}）`), maxSessIn),
+        h('div', null, h('label', null, '连接超时 (ms)'), connectIn),
+        h('div', null, h('label', null, '空闲超时 (秒)'), idleIn),
+        h('div', null, h('label', null, '限速 (kbps，0=不限)'), bwIn))),
+    h('div', { class: 'small muted', style: 'margin-top:10px' }, 'HTTP 回源由节点读取内容；HTTPS 回源由节点通过隧道校验内网证书链与名称；三种类型对外都使用同一 HTTPS 地址与 443 端口。启用规则即取消来源 IP/CIDR 限制（旧版本迁移规则的“原来源限制将取消”），请确认内网目标自身有登录与权限控制。'),
     errBox);
   function collect() {
     const body = {
-      id: idIn.value.trim(),
       name: nameIn.value.trim(),
       serviceType: typeSel.value,
       targetHost: targetHostIn.value.trim(),
       targetPort: parseInt(targetPortIn.value, 10) || 0,
-      remotePort: parseInt(remotePortIn.value, 10) || 0,
+      subdomain: normSub(),
       enabled: enChk.checked,
-      allowedSources: aclIn.value.split('\n').map(s => s.trim()).filter(Boolean),
-      maxSessions: parseInt(maxSessIn.value, 10) || 1,
       connectTimeoutMs: parseInt(connectIn.value, 10) || 5000,
       idleTimeoutSec: parseInt(idleIn.value, 10) || 60,
       bandwidthKbps: parseInt(bwIn.value, 10) || 0,
     };
-    if (pubHostIn.value.trim()) body.publicHost = pubHostIn.value.trim();
-    if (pubPortIn.value.trim()) body.publicPort = parseInt(pubPortIn.value, 10) || 0;
+    const maxSessRaw = maxSessIn.value.trim();
+    if (maxSessRaw !== '') {
+      body.maxSessions = parseInt(maxSessRaw, 10);
+    }
+    if (!isNew) body.id = rule.id;
+    if (typeSel.value === 'https' && tlsNameIn.value.trim()) body.tlsName = tlsNameIn.value.trim();
     return body;
   }
-  return { content, collect, errBox, typeSel, targetHostIn, targetPortIn, connectIn, idIn, enChk, aclIn };
+  return { content, collect, errBox, typeSel, targetHostIn, targetPortIn, connectIn, idIn: subIn, enChk, maxSessionsLimit: limit };
 }
 
 export async function tunnelRules(ctx) {
@@ -704,15 +721,34 @@ export async function tunnelRules(ctx) {
   let cursor = null;
   let nextCursor = null;
   let listRev = 0;
+  let maxSessionsLimit = 1;
+
+  async function refreshMaxSessionsLimit() {
+    const sr = await api('GET', '/tunnel/server');
+    if (sr.ok && sr.data) {
+      const cfgMax = parseInt(sr.data.maxSessions, 10);
+      const boardMax = parseInt(sr.data.boardMaxSessions, 10);
+      if (Number.isInteger(cfgMax) && cfgMax >= 1 && Number.isInteger(boardMax) && boardMax >= 1) {
+        maxSessionsLimit = Math.min(cfgMax, boardMax);
+      } else if (Number.isInteger(cfgMax) && cfgMax >= 1) {
+        maxSessionsLimit = cfgMax;
+      } else if (Number.isInteger(boardMax) && boardMax >= 1) {
+        maxSessionsLimit = boardMax;
+      }
+    }
+  }
 
   function accessUrl(rule) {
-    const host = rule.effectivePublicHost || rule.publicHost || '';
-    const port = rule.effectivePublicPort || rule.publicPort || rule.remotePort;
-    if (!host) return '';
-    if (rule.serviceType === 'tcp') return `${host}:${port}`;
-    const scheme = rule.serviceType === 'https' ? 'https' : 'http';
-    const def = (scheme === 'https' && port === 443) || (scheme === 'http' && port === 80);
-    return def ? `${scheme}://${host}/` : `${scheme}://${host}:${port}/`;
+    if (rule.httpsAddress) return rule.httpsAddress;
+    if (rule.publicHost) return `https://${rule.publicHost}`;
+    return '';
+  }
+  function ruleCodeHint(code) {
+    if (code === 'DOMAIN_IN_USE') return '该子域名已被占用，请换一个';
+    if (code === 'DOMAIN_INVALID') return '子域名前缀格式无效';
+    if (code === 'DOMAIN_ALLOC_FAILED') return '子域名分配失败，请重试';
+    if (code === 'QUOTA_EXCEEDED') return '规则并发或数量超出配额';
+    return '';
   }
 
   async function load() {
@@ -726,12 +762,13 @@ export async function tunnelRules(ctx) {
     const items = (r.data && r.data.items) || [];
     nextCursor = r.data ? r.data.nextCursor : null;
     if (!items.length) {
-      listBox.append(emptyState('暂无映射规则，点击右上角「新增规则」创建第一条端口映射'));
+      listBox.append(emptyState('暂无映射规则，点击右上角「新增规则」创建第一条域名接入规则'));
     }
     for (const rule of items) {
       const url = accessUrl(rule);
+      const published = rule.syncState === 'active' && !!url;
       const btns = [];
-      if (rule.syncState === 'active') {
+      if (published) {
         btns.push(h('button', { class: 'sm primary', onClick: async () => {
           const ok = await copyText(url);
           toast(ok ? `已复制：${url}` : '复制失败', ok ? 'ok' : 'warn');
@@ -741,7 +778,7 @@ export async function tunnelRules(ctx) {
       btns.push(h('button', { class: 'sm', onClick: async () => {
         const r2 = await api('POST', `/tunnel/rules/${encodeURIComponent(rule.id)}/test`, { body: {}, csrf: true });
         if (!r2.ok) { toast(errText(r2), 'bad'); return; }
-        toast(`${r2.data.ok ? '端口可连接，尚未验证网站或证书' : '目标不可连接'}（${r2.data.code}，${r2.data.durationMs} ms）`, r2.data.ok ? 'ok' : 'warn');
+        toast(`${r2.data.ok ? '目标可连接，尚未验证网站或证书' : '目标不可连接'}（${r2.data.code}，${r2.data.durationMs} ms）`, r2.data.ok ? 'ok' : 'warn');
         load();
       } }, '测试目标'));
       if (rule.syncState === 'rejected' || rule.syncState === 'offline' || rule.syncState === 'paused') {
@@ -766,27 +803,28 @@ export async function tunnelRules(ctx) {
         load();
       } }, '删除'));
 
-      const acls = rule.allowedSources || [];
+      const stateLabel = published ? badge('已发布', 'ok')
+        : (!rule.enabled ? badge('已停用', '')
+          : (rule.syncState === 'rejected' ? badge('已拒绝', 'bad') : badge('待同步', 'warn')));
       const cardEl = h('div', { class: 'entity-card' },
         h('div', { class: 'entity-head' },
           h('div', { class: 'entity-title' },
             h('span', null, rule.name || rule.id),
             h('span', { class: 'chip' }, rule.id),
-            badge(rule.serviceType.toUpperCase(), 'info'),
-            syncBadge(rule.syncState),
-            badge(rule.enabled ? '已启用' : '已停用', rule.enabled ? 'ok' : '')),
+            badge((rule.serviceType || 'tcp').toUpperCase(), 'info'),
+            rule.enabled ? syncBadge(rule.syncState) : badge('已停用', ''),
+            stateLabel),
           h('div', { class: 'row', style: 'gap:6px' }, btns)),
         h('div', { class: 'route-flow' },
-          h('span', { class: 'small muted' }, '外部访问'),
-          h('span', { class: 'mono' }, url || '—'),
-          rule.boundPort ? h('span', { class: 'small muted mono' }, `(绑定 :${rule.boundPort})`) : null,
+          h('span', { class: 'small muted' }, '访问地址'),
+          h('span', { class: 'mono' }, published ? url : (rule.subdomain ? `https://${rule.subdomain}.link.pubapp.dev（待同步）` : '待 Go 分配地址')),
           h('span', { class: 'route-arrow' }, '→'),
           h('span', { class: 'small muted' }, '内网目标'),
           h('span', { class: 'mono' }, `${rule.targetHost}:${rule.targetPort}`)),
         h('div', { class: 'entity-meta' },
           h('div', { class: 'meta-pair' },
-            h('div', { class: 'meta-k' }, '允许来源 ACL'),
-            h('div', { class: 'meta-v' }, acls.length ? h('div', { class: 'chips' }, acls.map(c => h('span', { class: 'chip' }, c))) : h('span', { class: 'muted' }, '空（仅可保存为停用草稿）'))),
+            h('div', { class: 'meta-k' }, '子域名前缀'),
+            h('div', { class: 'meta-v mono' }, rule.subdomain || '自动分配')),
           h('div', { class: 'meta-pair' },
             h('div', { class: 'meta-k' }, '并发 / 超时 / 限速'),
             h('div', { class: 'meta-v mono' }, `并发 ${rule.maxSessions} · 连接 ${rule.connectTimeoutMs}ms · 空闲 ${rule.idleTimeoutSec}s · ${rule.bandwidthKbps ? rule.bandwidthKbps + ' kbps' : '不限速'}`)),
@@ -794,8 +832,9 @@ export async function tunnelRules(ctx) {
             h('div', { class: 'meta-k' }, '目标探测'),
             h('div', { class: 'meta-v' }, `${rule.targetState}${rule.targetCheckedAt ? ' · ' + fmtTime(rule.targetCheckedAt) : ''}`)),
           rule.lastCode ? h('div', { class: 'meta-pair' },
-            h('div', { class: 'meta-k' }, '最近错误'),
-            h('div', { class: 'meta-v mono', style: 'color:var(--bad)' }, rule.lastCode)) : null));
+            h('div', { class: 'meta-k' }, '最近结果'),
+            h('div', { class: 'meta-v mono', style: 'color:var(--bad)' },
+              rule.lastCode + (ruleCodeHint(rule.lastCode) ? ' · ' + ruleCodeHint(rule.lastCode) : ''))) : null));
       listBox.append(cardEl);
     }
     if (cursor) pageBox.append(h('button', { class: 'sm', onClick: () => { cursor = null; load(); } }, '回到第一页'));
@@ -803,14 +842,23 @@ export async function tunnelRules(ctx) {
   }
 
   async function editRule(rule, isNew) {
-    const f = ruleForm(rule, isNew);
+    await refreshMaxSessionsLimit();
+    const f = ruleForm(rule, isNew, maxSessionsLimit);
     const modalRev = listRev;
     const saveBtn = h('button', { class: 'primary', onClick: async () => {
       clear(f.errBox);
       const body = f.collect();
-      if (!body.id) { f.errBox.append(warnBanner('请填写规则 ID')); return; }
-      if (body.enabled && body.allowedSources.length === 0) {
-        f.errBox.append(warnBanner('启用前请填写允许的来源网段（ACL）')); return;
+      const sub = (body.subdomain || '').trim();
+      if (sub && !/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(sub)) {
+        f.errBox.append(warnBanner('子域名前缀需为 1～63 位小写字母、数字或连字符，且首尾为字母或数字')); return;
+      }
+      if (!body.targetHost) { f.errBox.append(warnBanner('请填写内网目标主机')); return; }
+      if (!Number.isInteger(body.targetPort) || body.targetPort < 1 || body.targetPort > 65535) {
+        f.errBox.append(warnBanner('内网目标端口需为 1～65535')); return;
+      }
+      if (body.maxSessions !== undefined &&
+          (!Number.isInteger(body.maxSessions) || body.maxSessions < 1 || body.maxSessions > f.maxSessionsLimit)) {
+        f.errBox.append(warnBanner(`单规则最大并发需为 1～${f.maxSessionsLimit}（受当前设备配置与板卡上限限制）`)); return;
       }
       const rev = modalRev;
       const r = isNew
@@ -822,7 +870,7 @@ export async function tunnelRules(ctx) {
         return;
       }
       closeAllModals();
-      toast(isNew ? '规则已创建' : '规则已保存', 'ok');
+      toast(isNew ? '规则已创建，等待同步后发布地址' : '规则已保存，等待同步', 'ok');
       load();
     } }, isNew ? '创建规则' : '保存规则');
     const testBtn = h('button', { onClick: async () => {
@@ -840,7 +888,7 @@ export async function tunnelRules(ctx) {
   }
 
   wrap.append(
-    pageHead('映射规则', '一个公网 TCP 端口对应一条规则；同步状态为 active 后即可复制访问地址',
+    pageHead('映射规则', '每条规则使用独立的 https://xxx.link.pubapp.dev 地址（443 端口）；同步成功后显示「已发布」',
       h('button', { class: 'primary', onClick: () => editRule(null, true) }, '新增规则')),
     listBox,
     pageBox);
@@ -2030,7 +2078,7 @@ export async function systemMaintenance(ctx) {
                 if (!c) return;
                 const rr = await api('POST', '/system/restore', { body: { dryRun: false, config: backupConfig }, csrf: true, ifMatch: rev, confirm: c.token });
                 if (!rr.ok) { msgBox.append(errorBox(rr)); return; }
-                msgBox.append(h('div', { class: 'banner ok' }, '配置已恢复。请到「映射规则」逐项核对目标与 ACL，并重新填写令牌后启用穿透。'));
+                msgBox.append(h('div', { class: 'banner ok' }, '配置已恢复。旧规则默认停用且不再保留来源限制，请到「映射规则」逐项核对目标，重新填写令牌后逐条启用；设备 ID 不会被备份或覆盖。'));
                 clear(previewBox);
                 backupConfig = null;
               } }, '确认恢复'),
@@ -2042,7 +2090,7 @@ export async function systemMaintenance(ctx) {
 
   const dangerCard = h('div', { class: 'card card-danger' },
     cardHead('危险操作', badge('需二次确认', 'bad')),
-    h('div', { class: 'banner bad', style: 'margin-top:0' }, '重启会中断所有连接；恢复出厂将清除用户配置、凭据、管理员密码（恢复默认账户）、Wi-Fi 与所有规则任务，并重启进入免登录配网。管理证书与出厂密码基线保留。'),
+    h('div', { class: 'banner bad', style: 'margin-top:0' }, '重启会中断所有连接；恢复出厂将清除用户配置、令牌、管理员密码（恢复默认账户）、Wi-Fi 与所有规则任务，并重启进入免登录配网；设备随机 ID、管理证书与出厂密码基线保留。'),
     h('div', { class: 'actions' },
       h('button', { class: 'danger-outline', onClick: async () => {
         const c = await confirmOrToast('reboot', '确认重启设备？所有当前连接将断开。');

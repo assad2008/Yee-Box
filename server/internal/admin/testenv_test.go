@@ -200,6 +200,7 @@ func newTestEnv(t *testing.T, opts ...func(*testEnvSetup)) *testEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
+	application.SetDomainStore(store)
 	application.SetPolicyEngine(store.Engine())
 	if err := application.Start(); err != nil {
 		t.Fatal(err)

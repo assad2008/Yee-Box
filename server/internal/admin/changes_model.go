@@ -9,10 +9,37 @@ import (
 	"time"
 
 	"yeebox/server/internal/audit"
+	"yeebox/server/internal/config"
 	"yeebox/server/internal/policy"
 	"yeebox/server/internal/protocol"
 	"yeebox/server/internal/telemetry"
 )
+
+func isTokenIssueType(t string) bool {
+	switch t {
+	case "device.create", "device.credentials.issue", "device.token.issue",
+		"device.credentials.reissue", "device.token.reissue", "device.reissue",
+		"device.unbind":
+		return true
+	}
+	return false
+}
+
+func isDomainPauseType(t string) bool {
+	return t == "domain.pause" || t == "domain.resume" || t == "rule.pause" || t == "rule.resume"
+}
+
+func isDomainResumeType(t string) bool {
+	return t == "domain.resume" || t == "rule.resume"
+}
+
+func isDeviceConversion(cr *changeRequest, cur *policy.Policy) bool {
+	if cr == nil || cr.Type != "device.update" || cr.Device == nil || cur == nil {
+		return false
+	}
+	d := cur.DeviceByID(cr.DeviceID)
+	return d != nil && !d.IsDomain() && cr.Device.Mode == policy.DeviceModeDomain
+}
 
 // Impact summarises what applying a change will affect, computed from the
 // current live state without mutating anything.
@@ -35,7 +62,7 @@ type Impact struct {
 }
 
 type accountInput struct {
-	Username         *string   `json:"username"`
+	Username    *string   `json:"username"`
 	DisplayName *string   `json:"displayName"`
 	Role        *string   `json:"role"`
 	Groups      *[]string `json:"groups"`
@@ -54,6 +81,8 @@ type changeRequest struct {
 	Reason        string
 	Confirm       string
 	DeviceID      string
+	RuleID        string
+	ResetBinding  bool
 	EntryID       string
 	GroupID       string
 	TemplateID    string
@@ -233,6 +262,13 @@ func typeAllowedKeys(t string) ([]string, bool) {
 		return append(base, "deviceId", "tokenHash", "label"), true
 	case "device.credentials.remove":
 		return append(base, "deviceId", "slotId"), true
+	case "device.credentials.issue", "device.token.issue", "device.credentials.reissue",
+		"device.token.reissue", "device.unbind":
+		return append(base, "deviceId", "resetBinding"), true
+	case "device.reissue":
+		return append(base, "deviceId", "resetBinding"), true
+	case "domain.pause", "domain.resume", "rule.pause", "rule.resume":
+		return append(base, "deviceId", "ruleId"), true
 	case "entry.create":
 		return append(base, "entry"), true
 	case "entry.update":
@@ -333,11 +369,16 @@ func parseChangeRequest(raw []byte, requireReason bool) (*changeRequest, error) 
 	}
 	var e error
 	read := map[string]*string{
-		"deviceId": &cr.DeviceID, "entryId": &cr.EntryID, "groupId": &cr.GroupID,
+		"deviceId": &cr.DeviceID, "ruleId": &cr.RuleID, "entryId": &cr.EntryID, "groupId": &cr.GroupID,
 		"templateId": &cr.TemplateID, "poolId": &cr.PoolID, "accessSetId": &cr.AccessSetID,
 		"blockId": &cr.BlockID, "maintenanceId": &cr.MaintenanceID, "alertRuleId": &cr.AlertRuleID,
 		"accountId": &cr.AccountID, "backupId": &cr.BackupID, "slotId": &cr.SlotID,
 		"tokenHash": &cr.TokenHash, "label": &cr.Label, "expiresAt": &cr.ExpiresAt,
+	}
+	if raw, ok := m["resetBinding"]; ok {
+		if err := decodeStrictJSON(raw, &cr.ResetBinding); err != nil {
+			return nil, fmt.Errorf("resetBinding must be a boolean")
+		}
 	}
 	// groupId is a target for device.move but a lookup id for group.update/delete.
 	for key, dst := range read {
@@ -356,6 +397,11 @@ func parseChangeRequest(raw []byte, requireReason bool) (*changeRequest, error) 
 		"device.update": "deviceId", "device.enable": "deviceId", "device.disable": "deviceId",
 		"device.retire": "deviceId", "device.renew": "deviceId", "device.move": "deviceId",
 		"device.credentials.add": "deviceId", "device.credentials.remove": "deviceId",
+		"device.credentials.issue": "deviceId", "device.token.issue": "deviceId",
+		"device.credentials.reissue": "deviceId", "device.token.reissue": "deviceId",
+		"device.reissue": "deviceId", "device.unbind": "deviceId",
+		"domain.pause": "deviceId", "domain.resume": "deviceId",
+		"rule.pause": "deviceId", "rule.resume": "deviceId",
 		"entry.update": "entryId", "entry.pause": "entryId", "entry.resume": "entryId", "entry.delete": "entryId",
 		"group.update": "groupId", "group.delete": "groupId",
 		"template.update": "templateId", "template.delete": "templateId", "template.apply": "templateId",
@@ -381,6 +427,11 @@ func parseChangeRequest(raw []byte, requireReason bool) (*changeRequest, error) 
 	if reqType == "device.move" {
 		if strings.TrimSpace(cr.GroupID) == "" {
 			return nil, fmt.Errorf("groupId: required")
+		}
+	}
+	if reqType == "domain.pause" || reqType == "domain.resume" || reqType == "rule.pause" || reqType == "rule.resume" {
+		if strings.TrimSpace(cr.RuleID) == "" {
+			return nil, fmt.Errorf("ruleId: required")
 		}
 	}
 	if reqType == "device.credentials.add" {
@@ -551,8 +602,58 @@ func (s *Server) buildCandidate(acc Account, cr *changeRequest, current *policy.
 		d.InternalID = ""
 		d.CreatedAt = ""
 		d.RetiredAt = ""
+		d.TokenSlots = []policy.TokenSlot{}
+		if strings.TrimSpace(d.ID) == "" {
+			d.ID = policy.NewBusinessID("dev")
+		}
+		if d.Mode == "" {
+			d.Mode = policy.DeviceModeDomain
+		}
+		if d.Mode != policy.DeviceModeDomain {
+			return nil, nil, fmt.Errorf("new devices must use domain mode")
+		}
+		if strings.TrimSpace(d.DisplayName) == "" {
+			id := d.ID
+			if len(id) > 4 {
+				id = id[len(id)-4:]
+			}
+			d.DisplayName = "设备 " + strings.ToUpper(id)
+		}
+		d.Enabled = true
+		d.Owner = ""
+		d.RegisteredOnly = false
+		if d.Mode == policy.DeviceModeDomain {
+			d.PortRanges = [][2]int{}
+			d.SourceCidrs = []string{}
+		}
+		if d.GroupID == "" && acc.Role == RoleDeviceAdmin && len(acc.Groups) == 1 {
+			d.GroupID = acc.Groups[0]
+		}
+		if d.MaxRules == 0 {
+			d.MaxRules = config.MaxDeviceRules
+		}
+		if d.MaxSessions == 0 {
+			d.MaxSessions = config.MaxDeviceSessions
+		}
+		if d.MaxPending == 0 {
+			d.MaxPending = 2
+			if d.MaxPending > d.MaxSessions {
+				d.MaxPending = d.MaxSessions
+			}
+		}
+		if d.MaxQueued == 0 {
+			d.MaxQueued = 2
+			if d.MaxQueued > d.MaxSessions {
+				d.MaxQueued = d.MaxSessions
+			}
+		}
 		normalizeForCreateDevice(&d, now)
 		cand.Devices = append(cand.Devices, d)
+		// Record the assigned management id in the preview request so apply can
+		// attach the one-time token to the right device.
+		cr.Device.ID = d.ID
+		cr.Device.InternalID = d.InternalID
+		cr.Device.Mode = d.Mode
 	case "device.update":
 		idx := -1
 		for i := range cand.Devices {
@@ -567,27 +668,110 @@ func (s *Server) buildCandidate(acc Account, cr *changeRequest, current *policy.
 		cur := cand.Devices[idx]
 		// Keep identity, credentials and enabled state protected from generic
 		// update; credentials and enable/disable have dedicated change types.
+		// A legacy device may explicitly convert to domain mode once; the old
+		// entries, token and control connection are revoked by the conversion.
+		converting := !cur.IsDomain() && cr.Device.Mode == policy.DeviceModeDomain
+		if cur.IsDomain() && cr.Device.Mode != "" && cr.Device.Mode != policy.DeviceModeDomain {
+			return nil, nil, fmt.Errorf("domain-mode devices cannot switch to legacy mode")
+		}
+		if !cur.IsDomain() && cr.Device.Mode != "" && cr.Device.Mode != policy.DeviceModeLegacy && !converting {
+			return nil, nil, fmt.Errorf("invalid device mode %q", cr.Device.Mode)
+		}
 		next := *cr.Device
 		next.InternalID = cur.InternalID
 		next.ID = cur.ID
+		next.Mode = cur.Mode
+		if converting {
+			next.Mode = policy.DeviceModeDomain
+		}
 		next.TokenSlots = cur.TokenSlots
 		next.Enabled = cur.Enabled
 		next.CreatedAt = cur.CreatedAt
 		next.RetiredAt = ""
+		next.Owner = cur.Owner
+		next.RegisteredOnly = cur.RegisteredOnly
+		if converting {
+			next.RegisteredOnly = false
+		}
+		if next.DisplayName == "" {
+			next.DisplayName = cur.DisplayName
+		}
 		if next.DisplayName == "" {
 			next.DisplayName = cur.ID
+		}
+		if next.GroupID == "" {
+			next.GroupID = cur.GroupID
 		}
 		if next.Tags == nil {
 			next.Tags = []string{}
 		}
-		if next.SourceCidrs == nil {
-			next.SourceCidrs = cur.SourceCidrs
+		if cur.IsDomain() || converting {
+			next.PortRanges = [][2]int{}
+			next.SourceCidrs = []string{}
+		} else {
+			if next.SourceCidrs == nil {
+				next.SourceCidrs = cur.SourceCidrs
+			}
+			if next.PortRanges == nil {
+				next.PortRanges = cur.PortRanges
+			}
 		}
-		if next.PortRanges == nil {
-			next.PortRanges = cur.PortRanges
+		if converting {
+			// Revoke legacy entries and any blocks/windows tied to them.
+			removedEntries := map[string]bool{}
+			entries := cand.Entries[:0]
+			for _, en := range cand.Entries {
+				if en.DeviceID == cur.ID {
+					removedEntries[en.ID] = true
+					continue
+				}
+				entries = append(entries, en)
+			}
+			cand.Entries = entries
+			blocks := cand.Blocks[:0]
+			for _, b := range cand.Blocks {
+				if (b.Scope == "device" && b.Target == cur.ID) ||
+					(b.Scope == "entry" && removedEntries[b.Target]) {
+					continue
+				}
+				blocks = append(blocks, b)
+			}
+			cand.Blocks = blocks
+			maint := cand.Maintenance[:0]
+			for _, w := range cand.Maintenance {
+				if (w.Scope == "device" && w.Target == cur.ID) ||
+					(w.Scope == "entry" && removedEntries[w.Target]) {
+					continue
+				}
+				maint = append(maint, w)
+			}
+			cand.Maintenance = maint
 		}
 		next.UpdatedAt = policy.FormatTime(now)
 		cand.Devices[idx] = next
+	case "device.credentials.issue", "device.token.issue", "device.credentials.reissue",
+		"device.token.reissue", "device.reissue", "device.unbind":
+		d := cand.DeviceByID(cr.DeviceID)
+		if d == nil {
+			return nil, nil, fmt.Errorf("device %q not found", cr.DeviceID)
+		}
+		return current.Clone(), nil, nil
+	case "domain.pause", "domain.resume", "rule.pause", "rule.resume":
+		d := cand.DeviceByID(cr.DeviceID)
+		if d == nil {
+			return nil, nil, fmt.Errorf("device %q not found", cr.DeviceID)
+		}
+		if !d.IsDomain() {
+			return nil, nil, fmt.Errorf("device %q is not a domain-mode device", cr.DeviceID)
+		}
+		if !s.store.Ephemeral() {
+			if _, ok, err := s.store.CurrentDomain(d.InternalID, cr.RuleID); err != nil {
+				return nil, nil, err
+			} else if !ok {
+				return nil, nil, fmt.Errorf("domain rule %q not found on device %q", cr.RuleID, cr.DeviceID)
+			}
+		}
+		return current.Clone(), nil, nil
 	case "device.enable", "device.disable":
 		d := cand.DeviceByID(cr.DeviceID)
 		if d == nil {
@@ -721,6 +905,9 @@ func (s *Server) buildCandidate(acc Account, cr *changeRequest, current *policy.
 		cand.Devices = append(cand.Devices[:idx], cand.Devices[idx+1:]...)
 	case "entry.create":
 		e := *cr.Entry
+		if d := cand.DeviceByID(e.DeviceID); d != nil && d.IsDomain() {
+			return nil, nil, fmt.Errorf("domain-mode devices do not accept legacy port entries")
+		}
 		if e.ID == "" {
 			e.ID = policy.NewBusinessID("entry")
 		}
@@ -743,6 +930,9 @@ func (s *Server) buildCandidate(acc Account, cr *changeRequest, current *policy.
 		}
 		cur := cand.Entries[idx]
 		next := *cr.Entry
+		if d := cand.DeviceByID(next.DeviceID); d != nil && d.IsDomain() {
+			return nil, nil, fmt.Errorf("domain-mode devices do not accept legacy port entries")
+		}
 		next.ID = cur.ID
 		next.CreatedAt = cur.CreatedAt
 		next.UpdatedAt = policy.FormatTime(now)
@@ -888,15 +1078,17 @@ func (s *Server) buildCandidate(acc Account, cr *changeRequest, current *policy.
 			if d == nil {
 				return nil, nil, fmt.Errorf("device %q not found", id)
 			}
-			if tpl.SourceCidrs != nil && len(tpl.SourceCidrs) > 0 {
-				d.SourceCidrs = append([]string(nil), tpl.SourceCidrs...)
-			}
-			if tpl.PortPoolID != "" {
-				pl := cand.PoolByID(tpl.PortPoolID)
-				if pl == nil {
-					return nil, nil, fmt.Errorf("template port pool %q not found", tpl.PortPoolID)
+			if !d.IsDomain() {
+				if tpl.SourceCidrs != nil && len(tpl.SourceCidrs) > 0 {
+					d.SourceCidrs = append([]string(nil), tpl.SourceCidrs...)
 				}
-				d.PortRanges = append([][2]int(nil), pl.Ranges...)
+				if tpl.PortPoolID != "" {
+					pl := cand.PoolByID(tpl.PortPoolID)
+					if pl == nil {
+						return nil, nil, fmt.Errorf("template port pool %q not found", tpl.PortPoolID)
+					}
+					d.PortRanges = append([][2]int(nil), pl.Ranges...)
+				}
 			}
 			if tpl.MaxRules > 0 {
 				d.MaxRules = tpl.MaxRules
@@ -1087,6 +1279,9 @@ func (s *Server) buildCandidate(acc Account, cr *changeRequest, current *policy.
 		n := cloneNode(*cr.Node)
 		if n.Timezone == "" {
 			n.Timezone = current.Node.Timezone
+		}
+		if n.Domain == "" {
+			n.Domain = current.Node.Domain
 		}
 		cand.Node = n
 	case "backup.restore":
@@ -1671,7 +1866,7 @@ func nativeDeviceEqual(a, b *policy.Device, now time.Time) bool {
 			eb = false
 		}
 	}
-	if ea != eb || a.MaxRules != b.MaxRules || a.MaxSessions != b.MaxSessions || a.MaxPending != b.MaxPending ||
+	if a.Mode != b.Mode || ea != eb || a.MaxRules != b.MaxRules || a.MaxSessions != b.MaxSessions || a.MaxPending != b.MaxPending ||
 		a.MaxQueued != b.MaxQueued || a.BandwidthKbps != b.BandwidthKbps {
 		return false
 	}
@@ -1736,6 +1931,31 @@ func (s *Server) computeImpact(cur, cand *policy.Policy, cr *changeRequest, accM
 		b := &cand.Devices[i]
 		if cur.DeviceByID(b.ID) == nil {
 			affectedDevices[b.ID] = true
+		}
+	}
+	if cr != nil {
+		switch {
+		case isDeviceConversion(cr, cur):
+			if cr.DeviceID != "" && cur.DeviceByID(cr.DeviceID) != nil {
+				affectedDevices[cr.DeviceID] = true
+				imp.Warnings = append(imp.Warnings, "转换为域名模式将撤销旧入口、旧令牌与旧控制连接，并签发新令牌")
+			}
+		case cr.Type == "device.unbind":
+			if cr.DeviceID != "" && cur.DeviceByID(cr.DeviceID) != nil {
+				affectedDevices[cr.DeviceID] = true
+				imp.Warnings = append(imp.Warnings, "解除绑定将清除设备 ID 绑定、撤销旧令牌并重新签发，同时断开当前控制连接")
+			}
+		case isTokenIssueType(cr.Type) && cr.Type != "device.create":
+			if cr.DeviceID != "" && cur.DeviceByID(cr.DeviceID) != nil {
+				affectedDevices[cr.DeviceID] = true
+				imp.Warnings = append(imp.Warnings, "签发新令牌将撤销该设备旧令牌并断开当前控制连接")
+			}
+		case isDomainPauseType(cr.Type):
+			if isDomainResumeType(cr.Type) {
+				imp.Warnings = append(imp.Warnings, "恢复规则后将重新允许新的访问连接")
+			} else {
+				imp.Warnings = append(imp.Warnings, "暂停规则后新连接将被拒绝")
+			}
 		}
 	}
 	// Entry changes can revoke/alter rules on the node side without disconnect.

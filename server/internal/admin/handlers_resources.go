@@ -16,48 +16,90 @@ import (
 	"yeebox/server/internal/telemetry"
 )
 
+func (s *Server) deviceBinding(d *policy.Device) (policy.Binding, bool) {
+	if d == nil {
+		return policy.Binding{}, false
+	}
+	if s.app != nil {
+		if b, ok, err := s.app.DeviceBinding(d.InternalID); err == nil && ok {
+			return b, true
+		}
+	}
+	if s.store != nil && !s.store.Ephemeral() {
+		if b, ok, err := s.store.BindingByInternal(d.InternalID); err == nil && ok {
+			return b, true
+		}
+	}
+	return policy.Binding{}, false
+}
+
+func (s *Server) deviceLastReported(d *policy.Device, binding policy.Binding, ctrl *controlView) time.Time {
+	var latest time.Time
+	if t, err := policy.ParseTime(binding.LastReportedAt); err == nil {
+		latest = t
+	}
+	if s.app != nil {
+		if t, ok := s.app.LastReported(d.InternalID); ok && t.After(latest) {
+			latest = t
+		}
+	}
+	if ctrl != nil && ctrl.LastPing.After(latest) {
+		latest = ctrl.LastPing
+	}
+	return latest
+}
+
 func (s *Server) deviceView(acc Account, p *policy.Policy, d *policy.Device, ctrl *controlView, history []device.HistoryEvent, rules map[string]ruleView, live []liveSessionLite, now time.Time) map[string]any {
 	authStatus := authStatusOf(d, now)
-	cs := controlStateOf(d, ctrl, now)
+	binding, bound := s.deviceBinding(d)
+	var lastReported time.Time
+	if bound || ctrl != nil {
+		lastReported = s.deviceLastReported(d, binding, ctrl)
+	}
+	cs := deviceControlState(d, ctrl, bound, now)
 	slots := deviceSlotUsage(d, ctrl)
 	entryCount, listening, failed := 0, 0, 0
 	seenMsgs := 0
-	for i := range p.Entries {
-		e := &p.Entries[i]
-		if e.DeviceID != d.ID {
-			continue
-		}
-		entryCount++
-		rv, has := rules[e.DeviceID+"\x00"+e.RuleID]
-		if has {
-			seenMsgs++
-			if rv.Code == "OK" && rv.Started && rv.BoundPort != nil && *rv.BoundPort == e.RemotePort {
-				listening++
-			} else if rv.Code != "" && rv.Code != "OK" {
-				failed++
+	observedRules := 0
+	unregistered := 0
+	domain := d.IsDomain()
+	if !domain {
+		for i := range p.Entries {
+			e := &p.Entries[i]
+			if e.DeviceID != d.ID {
+				continue
+			}
+			entryCount++
+			rv, has := rules[e.DeviceID+"\x00"+e.RuleID]
+			if has {
+				seenMsgs++
+				if rv.Code == "OK" && rv.Started && rv.BoundPort != nil && *rv.BoundPort == e.RemotePort {
+					listening++
+				}
 			}
 		}
 	}
-	// Any observed rules for the device not in entries?
-	observedRules := 0
-	unregistered := 0
 	for k, rv := range rules {
-		if strings.HasPrefix(k, d.ID+"\x00") {
-			observedRules++
-			ruleID := strings.TrimPrefix(k, d.ID+"\x00")
-			found := false
-			for i := range p.Entries {
-				if p.Entries[i].DeviceID == d.ID && p.Entries[i].RuleID == ruleID {
-					found = true
-					break
-				}
+		if !strings.HasPrefix(k, d.ID+"\x00") {
+			continue
+		}
+		observedRules++
+		ruleID := strings.TrimPrefix(k, d.ID+"\x00")
+		if rv.Code != "" && rv.Code != "OK" {
+			failed++
+		}
+		if domain {
+			continue
+		}
+		found := false
+		for i := range p.Entries {
+			if p.Entries[i].DeviceID == d.ID && p.Entries[i].RuleID == ruleID {
+				found = true
+				break
 			}
-			if !found {
-				unregistered++
-				if rv.Code != "" && rv.Code != "OK" {
-					failed++
-				}
-			}
+		}
+		if !found {
+			unregistered++
 		}
 	}
 	business := "waiting_sync"
@@ -67,25 +109,43 @@ func (s *Server) deviceView(acc Account, p *policy.Policy, d *policy.Device, ctr
 			maint = true
 		}
 	}
-	switch {
-	case maint:
-		business = "maintenance"
-	case failed > 0 && listening == 0:
-		business = "all_failure"
-	case failed > 0:
-		business = "partial_failure"
-	case entryCount > 0 && listening == entryCount:
-		business = "normal"
-	case observedRules == 0 && (ctrl == nil || ctrl != nil):
-		business = "waiting_sync"
-	case entryCount == 0 && observedRules == 0:
-		business = "empty_snapshot"
-	case entryCount == 0 && observedRules > 0:
-		business = "unregistered_rules"
-	case entryCount > 0 && seenMsgs == 0:
-		business = "waiting_sync"
-	default:
-		business = "waiting_sync"
+	if domain {
+		okCount := observedRules - failed
+		switch {
+		case maint:
+			business = "maintenance"
+		case observedRules == 0:
+			business = "waiting_sync"
+		case okCount == 0:
+			business = "all_failure"
+		case failed > 0:
+			business = "partial_failure"
+		default:
+			business = "normal"
+		}
+	} else {
+		switch {
+		case maint:
+			business = "maintenance"
+		case failed > 0 && listening == 0:
+			business = "all_failure"
+		case failed > 0:
+			business = "partial_failure"
+		case entryCount > 0 && listening == entryCount:
+			business = "normal"
+		case observedRules == 0:
+			if entryCount == 0 && ctrl != nil {
+				business = "empty_snapshot"
+			} else {
+				business = "waiting_sync"
+			}
+		case entryCount == 0 && observedRules > 0:
+			business = "unregistered_rules"
+		case entryCount > 0 && seenMsgs == 0:
+			business = "waiting_sync"
+		default:
+			business = "waiting_sync"
+		}
 	}
 	activeSessions, queued := 0, 0
 	for _, ls := range live {
@@ -100,11 +160,13 @@ func (s *Server) deviceView(acc Account, p *policy.Policy, d *policy.Device, ctr
 	}
 	lastClosed := lastEventOf(history, "control_closed")
 	lastAuth := lastEventOf(history, "auth_ok")
-	lastHB := time.Time{}
-	if ctrl != nil {
-		lastHB = ctrl.LastPing
-	} else if lastAuth != nil {
-		lastHB = lastAuth.At
+	lastHB := lastReported
+	if lastHB.IsZero() && !d.IsDomain() {
+		if ctrl != nil {
+			lastHB = ctrl.LastPing
+		} else if lastAuth != nil {
+			lastHB = lastAuth.At
+		}
 	}
 	var firmware string
 	if ctrl != nil {
@@ -116,15 +178,27 @@ func (s *Server) deviceView(acc Account, p *policy.Policy, d *policy.Device, ctr
 	if g := p.GroupByID(d.GroupID); g != nil {
 		groupName = g.Name
 	}
+	mode := d.Mode
+	if mode == "" {
+		mode = policy.DeviceModeLegacy
+	}
+	ruleCount := observedRules
+	if !d.IsDomain() && entryCount > ruleCount {
+		ruleCount = entryCount
+	}
 	row := map[string]any{
 		"id": d.ID, "displayName": d.DisplayName, "groupId": d.GroupID, "groupName": groupName,
-		"owner": d.Owner, "tags": d.Tags, "purpose": d.Purpose, "enabled": d.Enabled,
+		"internalId": d.InternalID, "mode": mode,
+		"deviceId": binding.DeviceID, "boundAt": binding.BoundAt,
+		"lastReportedAt": fmtTime(lastReported), "onlineState": cs,
+		"tags": d.Tags, "purpose": d.Purpose, "enabled": d.Enabled,
 		"expiresAt": d.ExpiresAt, "registeredOnly": d.RegisteredOnly,
 		"portRanges": d.PortRanges, "sourceCidrs": d.SourceCidrs,
 		"maxRules": d.MaxRules, "maxSessions": d.MaxSessions, "maxPending": d.MaxPending,
 		"maxQueued": d.MaxQueued, "bandwidthKbps": d.BandwidthKbps,
 		"authStatus": authStatus, "controlState": cs, "businessState": business,
-		"firmware": firmware, "lastHeartbeat": fmtTime(lastHB),
+		"firmware": firmware, "lastHeartbeat": fmtTime(lastReported),
+		"ruleCount": ruleCount,
 		"lastClosedReason": func() string {
 			if lastClosed != nil {
 				return lastClosed.Code
@@ -204,7 +278,8 @@ func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if query != "" {
-			hay := strings.ToLower(d.ID + " " + d.DisplayName + " " + d.Owner + " " + strings.Join(d.Tags, " ") + " " + d.Purpose)
+			b, _ := s.deviceBinding(d)
+			hay := strings.ToLower(d.ID + " " + d.DisplayName + " " + b.DeviceID + " " + d.Mode + " " + strings.Join(d.Tags, " ") + " " + d.Purpose)
 			if !strings.Contains(hay, query) {
 				continue
 			}
@@ -214,8 +289,11 @@ func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
 			history = s.app.DeviceHistory(d.ID)
 		}
 		row := s.deviceView(ac.Account, p, d, controls[d.ID], history, rules, live, now)
-		if statusF != "" && row["controlState"] != statusF {
-			continue
+		if statusF != "" {
+			cs := fmt.Sprint(row["controlState"])
+			if cs != statusF && !(statusF == "disabled" && cs == "expired") {
+				continue
+			}
 		}
 		if authF != "" && row["authStatus"] != authF {
 			continue
@@ -243,6 +321,16 @@ func (s *Server) handleDeviceDetail(w http.ResponseWriter, r *http.Request) {
 	controls := s.buildControlViews()
 	rules := s.buildRuleViews()
 	live := s.liveLite()
+	domainRows := map[string]policy.DomainRule{}
+	if s.store != nil && !s.store.Ephemeral() {
+		if rows, err := s.store.DomainsForInternal(d.InternalID); err == nil {
+			for _, dr := range rows {
+				if dr.IsCurrent {
+					domainRows[dr.RuleID] = dr
+				}
+			}
+		}
+	}
 	var history []device.HistoryEvent
 	if s.app != nil {
 		history = s.app.DeviceHistory(d.ID)
@@ -268,14 +356,22 @@ func (s *Server) handleDeviceDetail(w http.ResponseWriter, r *http.Request) {
 			if rs.DeviceID != d.ID {
 				continue
 			}
-			ruleRows = append(ruleRows, map[string]any{
+			httpsAddress := ""
+			if rs.Domain && rs.PublicHost != nil && *rs.PublicHost != "" {
+				httpsAddress = "https://" + *rs.PublicHost
+			}
+			row := map[string]any{
 				"deviceId": rs.DeviceID, "ruleId": rs.RuleID, "gen": rs.Gen, "rev": rs.Rev,
+				"domain": rs.Domain, "serviceType": rs.ServiceType, "subdomain": rs.Subdomain,
+				"tlsName": rs.TLSName, "publicHost": rs.PublicHost, "httpsAddress": httpsAddress,
+				"paused":     domainRows[rs.RuleID].Paused,
 				"remotePort": rs.RemotePort, "allowedSources": rs.AllowedSources,
 				"maxSessions": rs.MaxSessions, "idleTimeoutSec": rs.IdleTimeoutSec,
 				"bandwidthKbps": rs.BandwidthKbps, "code": rs.Code, "boundPort": rs.BoundPort,
 				"listenerStarted": rs.ListenerStarted, "listenerStartedAt": fmtTime(rs.ListenerStartedAt),
 				"updatedAt": fmtTime(rs.UpdatedAt),
-			})
+			}
+			ruleRows = append(ruleRows, row)
 		}
 	}
 	sessionsOut := []map[string]any{}
@@ -669,6 +765,16 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 	codeF := q.Get("code")
 	items := []map[string]any{}
 	live := s.liveLite()
+	domainInfo := map[string]policy.DomainRule{}
+	if s.store != nil && !s.store.Ephemeral() {
+		if rows, err := s.store.AllDomains(); err == nil {
+			for _, dr := range rows {
+				if dr.IsCurrent {
+					domainInfo[dr.InternalID+"\x00"+dr.RuleID] = dr
+				}
+			}
+		}
+	}
 	for _, rs := range s.app.RulesSnapshot() {
 		d := p.DeviceByID(rs.DeviceID)
 		if d == nil || !inGroupScope(ac.Account, d.GroupID) {
@@ -678,6 +784,46 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if codeF != "" && rs.Code != codeF {
+			continue
+		}
+		active, queued := 0, 0
+		for _, ls := range live {
+			if ls.DeviceID == rs.DeviceID && ls.RuleID == rs.RuleID {
+				if ls.State == "queued" {
+					queued++
+				} else {
+					active++
+				}
+			}
+		}
+		if rs.Domain {
+			dr := domainInfo[d.InternalID+"\x00"+rs.RuleID]
+			paused := dr.Paused
+			dec := eng.AuthorizeDomainRule(rs.DeviceID, rs.RuleID, now)
+			if paused {
+				dec = policy.RuleDecision{Allowed: false, Code: "RULE_PAUSED", Reason: "rule_paused"}
+			}
+			host := ""
+			if rs.PublicHost != nil {
+				host = *rs.PublicHost
+			}
+			addr := ""
+			if host != "" {
+				addr = "https://" + host
+			}
+			items = append(items, map[string]any{
+				"deviceId": rs.DeviceID, "ruleId": rs.RuleID, "gen": rs.Gen, "rev": rs.Rev,
+				"domain": true, "serviceType": rs.ServiceType, "subdomain": rs.Subdomain,
+				"tlsName": rs.TLSName, "publicHost": rs.PublicHost, "httpsAddress": addr,
+				"paused": paused, "remotePort": 0, "allowedSources": []string{},
+				"maxSessions": rs.MaxSessions, "idleTimeoutSec": rs.IdleTimeoutSec,
+				"bandwidthKbps": rs.BandwidthKbps, "code": rs.Code, "boundPort": nil,
+				"listenerStarted": false, "listenerStartedAt": "",
+				"updatedAt": fmtTime(rs.UpdatedAt), "authorization": "domain_rule",
+				"entryId": "", "entryName": "",
+				"activeSessions": active, "queued": queued,
+				"nodeDecision": map[string]any{"allowed": dec.Allowed, "code": dec.Code, "reason": dec.Reason},
+			})
 			continue
 		}
 		entry := p.EntryByID("")
@@ -702,18 +848,10 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 			authState = "unregistered_denied"
 		}
 		dec := eng.AuthorizeRule(rs.DeviceID, rs.RuleID, rs.RemotePort, now)
-		active, queued := 0, 0
-		for _, ls := range live {
-			if ls.DeviceID == rs.DeviceID && ls.RuleID == rs.RuleID {
-				if ls.State == "queued" {
-					queued++
-				} else {
-					active++
-				}
-			}
-		}
 		items = append(items, map[string]any{
 			"deviceId": rs.DeviceID, "ruleId": rs.RuleID, "gen": rs.Gen, "rev": rs.Rev,
+			"domain": false, "serviceType": "tcp", "publicHost": nil, "httpsAddress": "",
+			"paused":     false,
 			"remotePort": rs.RemotePort, "allowedSources": rs.AllowedSources,
 			"maxSessions": rs.MaxSessions, "idleTimeoutSec": rs.IdleTimeoutSec,
 			"bandwidthKbps": rs.BandwidthKbps, "code": rs.Code, "boundPort": rs.BoundPort,
@@ -816,7 +954,7 @@ func (s *Server) portRow(p *policy.Policy, port int, rules []map[string]any, lis
 	}
 	authDevices := []string{}
 	for _, d := range p.Devices {
-		if d.AuthorizedPort(port) {
+		if !d.IsDomain() && d.AuthorizedPort(port) {
 			authDevices = append(authDevices, d.ID)
 		}
 	}
@@ -917,7 +1055,7 @@ func (s *Server) handlePorts(w http.ResponseWriter, r *http.Request) {
 	if s.app != nil {
 		for _, rs := range s.app.RulesSnapshot() {
 			d := p.DeviceByID(rs.DeviceID)
-			if d == nil || !inGroupScope(ac.Account, d.GroupID) {
+			if d == nil || !inGroupScope(ac.Account, d.GroupID) || rs.Domain {
 				continue
 			}
 			rules = append(rules, map[string]any{"deviceId": rs.DeviceID, "ruleId": rs.RuleID, "remotePort": rs.RemotePort, "code": rs.Code, "gen": rs.Gen, "boundPort": rs.BoundPort})
@@ -1068,6 +1206,9 @@ func (s *Server) handleAccessPolicies(w http.ResponseWriter, r *http.Request) {
 		if !inGroupScope(ac.Account, d.GroupID) {
 			continue
 		}
+		if d.IsDomain() {
+			continue
+		}
 		entriesOut := []map[string]any{}
 		for j := range p.Entries {
 			e := &p.Entries[j]
@@ -1171,6 +1312,10 @@ func (s *Server) handleAccessSimulate(w http.ResponseWriter, r *http.Request) {
 	dev := p.DeviceByID(deviceID)
 	if dev == nil {
 		s.writeError(w, r, http.StatusNotFound, "NOT_FOUND", "device not found", "", "")
+		return
+	}
+	if dev.IsDomain() {
+		s.writeError(w, r, http.StatusUnprocessableEntity, "VALIDATION_FAILED", "domain-mode devices have no source/CIDR admission policy", "deviceId", "")
 		return
 	}
 	if entry == nil && port == 0 {

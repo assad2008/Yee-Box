@@ -756,7 +756,7 @@ cJSON *system_backup_json(void)
         cJSON_Delete(snap);
         return NULL;
     }
-    cJSON_AddNumberToObject(out, "schemaVersion", 1);
+    cJSON_AddNumberToObject(out, "schemaVersion", 2);
     time_t now = system_time_now();
     char iso[24] = {0};
     system_time_format_iso(now, iso, sizeof(iso));
@@ -770,8 +770,8 @@ cJSON *system_backup_json(void)
 
     const cJSON *tunnel = cJSON_GetObjectItemCaseSensitive(snap, "tunnel");
     cJSON *tb = cJSON_CreateObject();
-    static const char *const tfields[] = { "host", "port", "tlsServerName", "deviceId",
-                                           "maxSessions", "extraTargetCidrs" };
+    /* Identity/token are never exported; host/port/tls are fixed constants. */
+    static const char *const tfields[] = { "maxSessions", "extraTargetCidrs" };
     for (size_t i = 0; i < sizeof(tfields) / sizeof(tfields[0]); i++) {
         const cJSON *v = tunnel ? cJSON_GetObjectItemCaseSensitive(tunnel, tfields[i]) : NULL;
         if (v) {
@@ -835,12 +835,13 @@ static cJSON *build_restore_candidate(const cJSON *backup, bool *ok,
         }
     }
     const cJSON *sv = cJSON_GetObjectItemCaseSensitive(backup, "schemaVersion");
-    if (!sv || !cJSON_IsNumber(sv) || sv->valueint != 1) {
+    if (!sv || !cJSON_IsNumber(sv) || (sv->valueint != 1 && sv->valueint != 2)) {
         if (err_code && code_sz) strlcpy(err_code, "BACKUP_INVALID", code_sz);
         if (err_field && field_sz) strlcpy(err_field, "schemaVersion", field_sz);
         if (err_msg && msg_sz) strlcpy(err_msg, "备份版本不受支持", msg_sz);
         return NULL;
     }
+    bool backup_v1 = sv->valueint == 1;
     const cJSON *bsettings = cJSON_GetObjectItemCaseSensitive(backup, "settings");
     const cJSON *bmenu = cJSON_GetObjectItemCaseSensitive(backup, "menu");
     const cJSON *btunnel = cJSON_GetObjectItemCaseSensitive(backup, "tunnel");
@@ -873,8 +874,12 @@ static cJSON *build_restore_candidate(const cJSON *backup, bool *ok,
         return NULL;
     }
     cJSON_AddBoolToObject(nt, "enabled", false);
-    static const char *const tfields[] = { "host", "port", "tlsServerName", "deviceId",
-                                           "maxSessions", "extraTargetCidrs" };
+    /* Fixed endpoint; never import old server/identity fields from backup. */
+    cJSON_AddStringToObject(nt, "host", YB_TUNNEL_SERVER_HOST);
+    cJSON_AddNumberToObject(nt, "port", YB_TUNNEL_SERVER_PORT);
+    cJSON_AddStringToObject(nt, "tlsServerName", YB_TUNNEL_SERVER_TLS_NAME);
+    cJSON_AddStringToObject(nt, "deviceId", "");
+    static const char *const tfields[] = { "maxSessions", "extraTargetCidrs" };
     for (size_t i = 0; i < sizeof(tfields) / sizeof(tfields[0]); i++) {
         const cJSON *v = cJSON_GetObjectItemCaseSensitive(btunnel, tfields[i]);
         if (v) cJSON_AddItemToObject(nt, tfields[i], cJSON_Duplicate(v, true));
@@ -902,7 +907,39 @@ static cJSON *build_restore_candidate(const cJSON *backup, bool *ok,
     }
     cJSON *nrules = cJSON_CreateArray();
     for (const cJSON *r = brules->child; r; r = r->next) {
-        cJSON *copy = cJSON_Duplicate(r, true);
+        cJSON *copy = NULL;
+        if (backup_v1) {
+            /* v1 rules carried public/port/ACL fields; keep safe forwarding
+             * fields only, old rules remain disabled. */
+            copy = cJSON_CreateObject();
+            if (!copy) continue;
+            const char *keep[] = { "id", "name", "serviceType", "targetHost", "targetPort",
+                                   "maxSessions", "connectTimeoutMs", "idleTimeoutSec",
+                                   "bandwidthKbps" };
+            for (size_t i = 0; i < sizeof(keep) / sizeof(keep[0]); i++) {
+                const cJSON *v = cJSON_GetObjectItemCaseSensitive(r, keep[i]);
+                if (v) cJSON_AddItemToObject(copy, keep[i], cJSON_Duplicate(v, true));
+            }
+            const cJSON *idj = cJSON_GetObjectItemCaseSensitive(copy, "id");
+            if (!cJSON_GetObjectItemCaseSensitive(copy, "name")) {
+                char auto_name[48];
+                const char *rid = (idj && cJSON_IsString(idj)) ? idj->valuestring : "rule";
+                snprintf(auto_name, sizeof(auto_name), "规则 %s", rid);
+                cJSON_AddStringToObject(copy, "name", auto_name);
+            }
+            if (!cJSON_GetObjectItemCaseSensitive(copy, "serviceType")) {
+                cJSON_AddStringToObject(copy, "serviceType", "tcp");
+            }
+            cJSON_AddStringToObject(copy, "subdomain", "");
+            const cJSON *svc = cJSON_GetObjectItemCaseSensitive(copy, "serviceType");
+            if (svc && cJSON_IsString(svc) && strcmp(svc->valuestring, "https") == 0) {
+                const cJSON *th = cJSON_GetObjectItemCaseSensitive(copy, "targetHost");
+                cJSON_AddStringToObject(copy, "tlsName",
+                                        (th && cJSON_IsString(th)) ? th->valuestring : "");
+            }
+        } else {
+            copy = cJSON_Duplicate(r, true);
+        }
         if (!copy) continue;
         cJSON_ReplaceItemInObjectCaseSensitive(copy, "enabled", cJSON_CreateBool(false));
         config_normalize_rule(copy, max_sessions);
@@ -1060,8 +1097,7 @@ cJSON *system_restore_dry_run(const cJSON *backup)
         cJSON *cur_view = cJSON_CreateObject();
         cJSON_AddBoolToObject(cur_view, "enabled",
                               cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(cur_t, "enabled")));
-        static const char *const tf[] = { "host", "port", "tlsServerName", "deviceId",
-                                          "maxSessions", "extraTargetCidrs" };
+        static const char *const tf[] = { "maxSessions", "extraTargetCidrs" };
         cJSON *ct_view = cJSON_CreateObject();
         cJSON_AddBoolToObject(ct_view, "enabled", false);
         for (size_t i = 0; i < sizeof(tf) / sizeof(tf[0]); i++) {
@@ -1111,6 +1147,7 @@ esp_err_t system_restore_apply(const cJSON *backup, uint32_t expected_rev,
     cJSON_Delete(cand);
     if (err == ESP_OK) {
         config_store_set_tunnel_token(NULL);
+        config_store_discard_staged_token();
     }
     return err;
 }

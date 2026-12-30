@@ -36,7 +36,7 @@
   const CHANGE_TYPE_LABELS = {
     'device.create': '登记设备', 'device.update': '修改设备授权', 'device.enable': '启用设备', 'device.disable': '停用设备',
     'device.retire': '退役设备', 'device.renew': '续期设备', 'device.move': '移交设备', 'device.credentials.add': '添加备用凭据',
-    'device.credentials.remove': '撤销凭据槽位', 'entry.create': '新建公网入口', 'entry.update': '修改公网入口',
+    'device.credentials.remove': '撤销凭据槽位', 'device.credentials.issue': '重新签发设备令牌', 'device.token.issue': '重新签发设备令牌', 'device.credentials.reissue': '重新签发设备令牌', 'device.token.reissue': '重新签发设备令牌', 'device.reissue': '更换硬件并重新签发', 'device.unbind': '解除设备绑定并重签', 'domain.pause': '暂停域名规则', 'domain.resume': '恢复域名规则', 'entry.create': '新建公网入口', 'entry.update': '修改公网入口',
     'entry.pause': '暂停入口接入', 'entry.resume': '恢复入口接入', 'entry.delete': '释放公网入口',
     'group.create': '新建设备组', 'group.update': '修改设备组', 'group.delete': '删除设备组',
     'template.create': '新建策略模板', 'template.update': '修改策略模板', 'template.delete': '删除策略模板', 'template.apply': '应用策略模板',
@@ -54,7 +54,7 @@
     'admin_session.revoke': '注销管理会话', 'certificate.reload': '重载证书', 'backup.create': '立即备份', 'notification.test': '测试通知',
   };
   const AUTH_STATUS = { valid: ['有效', 'green'], expiring: ['即将到期', 'orange'], expired: ['已过期', 'red'], disabled: ['已停用', 'gray'] };
-  const CONTROL_STATE = { online: ['在线', 'green'], heartbeat_paused: ['心跳暂停', 'orange'], offline: ['离线', 'gray'], disabled: ['已停用', 'gray'], expired: ['授权过期', 'red'] };
+  const CONTROL_STATE = { online: ['在线', 'green'], heartbeat_paused: ['心跳暂停', 'orange'], offline: ['离线', 'gray'], pending_binding: ['待绑定', 'blue'], disabled: ['已停用', 'gray'], expired: ['授权过期', 'red'] };
   const BUSINESS_STATE = {
     normal: ['正常', 'green'], waiting_sync: ['等待同步', 'blue'], empty_snapshot: ['空快照', 'gray'],
     partial_failure: ['部分失败', 'orange'], all_failure: ['全部失败', 'red'], maintenance: ['维护中', 'purple'],
@@ -1061,6 +1061,7 @@
       : '风险操作：请输入对象名称以确认：' + pv.confirmHint;
     const bodyKids = [
       h('div', { class: 'notice' }, h('strong', null, '变更原因：'), payload.reason),
+      pv.tokenIssueNote ? notice(pv.tokenIssueNote, 'warning') : null,
       pv.requiresApproval ? notice('此变更需要双人审批：提交后需由另一名有权限的管理员批准。', 'warning') : null,
       section('影响范围', impactSummary(pv.impact)),
       section('差异预览', diffTable(pv.diff)),
@@ -1123,6 +1124,12 @@
         h('div', { class: 'copy-row' }, h('div', { class: 'code-block' }, data.secrets.activationCode), copyButton(data.secrets.activationCode, '复制激活码')),
         data.secrets.activationExpiresAt ? h('div', { class: 'small muted' }, '过期时间：' + fmtTime(data.secrets.activationExpiresAt) + '（15 分钟内仅可使用一次）') : null,
         data.secrets.username ? h('div', { class: 'small muted' }, '账户：' + data.secrets.username + ' · 请使用激活码和用户名激活账户') : null));
+    }
+    if (data.secrets && data.secrets.deviceToken) {
+      kids.push(h('div', { class: 'notice notice-warning' },
+        h('div', null, h('strong', null, '设备令牌（仅显示一次，请立即复制并填入 ESP32 的「设备接入」）：')),
+        h('div', { class: 'copy-row' }, h('div', { class: 'code-block' }, data.secrets.deviceToken), copyButton(data.secrets.deviceToken, '复制令牌')),
+        h('div', { class: 'small muted' }, '管理编号：' + (data.secrets.deviceId || '—') + (data.secrets.displayName ? ' · ' + data.secrets.displayName : ''))));
     }
     if (data.secrets && data.secrets.backup) {
       kids.push(notice('已创建备份：' + data.secrets.backup.id, 'success'));
@@ -1414,10 +1421,10 @@
     const canManage = !!(state.capabilities && state.capabilities.permissions.manageDevices);
     const canOperate = !!(state.capabilities && state.capabilities.permissions.operate);
 
-    const qInput = textInput({ value: query.q || '', placeholder: '设备 ID 或别名', 'aria-label': '搜索设备' });
+    const qInput = textInput({ value: query.q || '', placeholder: '管理编号、上报设备 ID、名称或标签', 'aria-label': '搜索设备' });
     const groupSel = selectInput([{ value: '', label: '全部组' }].concat(groups.map((g) => ({ value: g.id, label: g.name, selected: query.group === g.id }))));
     const statusSel = selectInput([
-      { value: '', label: '全部控制状态' }, { value: 'online', label: '在线' }, { value: 'heartbeat_paused', label: '心跳暂停' },
+      { value: '', label: '全部状态' }, { value: 'pending_binding', label: '待绑定' }, { value: 'online', label: '在线' }, { value: 'heartbeat_paused', label: '心跳暂停' },
       { value: 'offline', label: '离线' }, { value: 'disabled', label: '停用/过期' },
     ].map((o) => Object.assign(o, { selected: query.status === o.value })));
     const authSel = selectInput([
@@ -1489,9 +1496,9 @@
           cb.addEventListener('change', () => { if (cb.checked) selected.add(r.id); else selected.delete(r.id); updateSelectionUI(); const tr = cb.closest('tr'); if (tr) tr.classList.toggle('selected', cb.checked); });
           return cb;
         } },
-        { label: '设备名称', render: (r) => h('div', null, h('a', { href: '#/devices/' + encodeURIComponent(r.id), onClick: (e) => { e.preventDefault(); navigate('/devices/' + encodeURIComponent(r.id)); } }, r.displayName), h('div', { class: 'small muted mono' }, r.id)) },
+        { label: '设备名称', render: (r) => h('div', null, h('a', { href: '#/devices/' + encodeURIComponent(r.id), onClick: (e) => { e.preventDefault(); navigate('/devices/' + encodeURIComponent(r.id)); } }, r.displayName), h('div', { class: 'small muted mono' }, r.deviceId || '待绑定' ) ) },
         { label: '状态', render: (r) => h('div', { class: 'inline-fields' }, statusBadge(CONTROL_STATE, r.controlState), statusBadge(AUTH_STATUS, r.authStatus), r.businessState && r.businessState !== 'waiting_sync' ? statusBadge(BUSINESS_STATE, r.businessState) : null) },
-        { label: '监听/上报', render: (r) => h('span', { title: '监听入口数 / 设备上报规则数' }, r.listeningCount + ' / ' + r.observedRuleCount) },
+        { label: '最近上报 / 规则', render: (r) => h('div', null, h('div', { class: 'small' }, r.lastReportedAt ? timeEl(r.lastReportedAt) : '—'), h('div', { class: 'small muted' }, '规则 ' + (r.ruleCount || 0))) },
         { label: '活动会话', render: (r) => String(r.activeSessions || 0) + (r.queued ? ' (+' + r.queued + ' 排队)' : '') },
         { label: '固件', secondary: true, render: (r) => r.firmware || '—' },
         { label: '所属组', secondary: true, render: (r) => r.groupName || '未分组' },
@@ -1569,114 +1576,37 @@
     if (!(state.capabilities && state.capabilities.permissions.manageDevices)) {
       return { node: h('div', { class: 'panel' }, notice('当前角色不能登记设备。', 'warning')), realtime: false };
     }
-    const [groupsData, templatesData, poolsData] = await Promise.all([
-      api('GET', '/groups').catch(() => ({ items: [] })),
-      api('GET', '/templates').catch(() => ({ items: [] })),
-      api('GET', '/port-pools').catch(() => ({ items: [] })),
-    ]);
+    const groupsData = await api('GET', '/groups').catch(() => ({ items: [] }));
     const groups = groupsData.items || [];
-    const templates = templatesData.items || [];
-    const pools = poolsData.items || [];
-    const nameInput = textInput({ placeholder: '实验室设备', required: true });
-    const idInput = textInput({ placeholder: 'box-01', pattern: '^[a-z0-9][a-z0-9_-]{0,31}$', required: true });
-    const groupSel = selectInput([{ value: '', label: '未分组（仅全局管理员可见）' }].concat(groups.map((g) => ({ value: g.id, label: g.name }))));
-    const ownerInput = textInput({ placeholder: '负责人' });
-    const tagsInput = textInput({ placeholder: '用逗号分隔，如 lab, web' });
-    const purposeInput = textInput({ placeholder: '用途说明' });
-    const expiresInput = h('input', { class: 'input', type: 'datetime-local' });
-    const regOnlyInput = h('input', { type: 'checkbox', checked: true });
-    const enabledInput = h('input', { type: 'checkbox' });
-    const portsInput = textArea({ placeholder: '每行一段，如 20000-20009（1024～65535，最多 8 段）', rows: 3 });
-    const sourcesInput = textArea({ placeholder: '每行一个 IPv4 CIDR，如 203.0.113.0/24', rows: 3 });
-    const tplSel = selectInput([{ value: '', label: '不使用模板' }].concat(templates.map((t) => ({ value: t.id, label: t.name + ' (v' + t.version + ')' }))));
-    const maxRulesInput = h('input', { class: 'input', type: 'number', min: 1, max: 16, value: '4' });
-    const maxSessionsInput = h('input', { class: 'input', type: 'number', min: 1, max: 4, value: '2' });
-    const maxPendingInput = h('input', { class: 'input', type: 'number', min: 1, max: 4, value: '2' });
-    const maxQueuedInput = h('input', { class: 'input', type: 'number', min: 0, max: 4, value: '2' });
-    const bwInput = h('input', { class: 'input', type: 'number', min: 0, max: 100000, value: '0' });
-    const hashInput = textInput({ placeholder: '64 位小写十六进制 SHA-256 摘要', maxlength: 64, class: 'input mono' });
-    const slotLabelInput = textInput({ placeholder: '如 primary' });
-    const reasonInput = textArea({ placeholder: '登记原因（必填）', rows: 2 });
+    const nameInput = textInput({ placeholder: '例如 办公室 NAS（可留空自动生成）' });
+    const groupSel = selectInput([{ value: '', label: '未分组（系统管理员）' }].concat(groups.map((g) => ({ value: g.id, label: g.name }))));
+    const tagsInput = textInput({ placeholder: '用逗号分隔，如 office, nas' });
     const errBox = modalErrorBox();
-
-    tplSel.addEventListener('change', () => {
-      const t = templates.find((x) => x.id === tplSel.value);
-      if (!t) return;
-      if (t.portPoolId) {
-        const pl = pools.find((p) => p.id === t.portPoolId);
-        if (pl) portsInput.value = rangesToText(pl.ranges);
-      }
-      if (t.sourceCidrs && t.sourceCidrs.length) sourcesInput.value = listToText(t.sourceCidrs);
-      maxRulesInput.value = t.maxRules; maxSessionsInput.value = t.maxSessions; maxPendingInput.value = t.maxPending;
-      maxQueuedInput.value = t.maxQueued; bwInput.value = t.bandwidthKbps;
-      if (t.validityDays > 0) expiresInput.value = toLocalInput(new Date(Date.now() + t.validityDays * 86400000).toISOString());
-    });
-
     const form = h('form', { novalidate: true },
-      section('1. 识别设备', h('div', { class: 'form-grid' },
-        formRow('设备 ID', idInput, '唯一且保存后不可修改，匹配 ^[a-z0-9][a-z0-9_-]{0,31}$', true),
-        formRow('显示名称', nameInput, '', true),
-        formRow('所属组', groupSel, '', false),
-        formRow('负责人', ownerInput, '', false),
-        formRow('标签', tagsInput, '用逗号分隔', false),
-        formRow('用途', purposeInput, '', false),
-        formRow('有效期至', expiresInput, '留空表示长期有效；到期将拒绝新认证并撤销连接', false),
-        formRow('规则模式', h('div', null, checkboxRow('仅允许已登记入口（推荐，新设备默认）', true, { checked: regOnlyInput.checked, onchange: (e) => { regOnlyInput.checked = e.target.checked; } }), checkboxRow('登记后立即启用（默认禁用）', false, { checked: enabledInput.checked, onchange: (e) => { enabledInput.checked = e.target.checked; } })), '', false)),
-      ),
-      section('2. 分配资源', h('div', null,
-        formRow('从策略模板填充', tplSel, '仅复制具体值，模板后续修改不会自动回写设备', false),
+      section('添加设备', h('div', null,
         h('div', { class: 'form-grid' },
-          formRow('设备端口段', portsInput, '闭区间，每行 lo-hi；排除保留和接入端口', true),
-          formRow('设备来源 CIDR', sourcesInput, '1～8 个规范 IPv4 CIDR，拒绝 /0 与主机位未清零', true),
-          formRow('最大规则数', maxRulesInput, '1～min(16, 授权端口数)', true),
-          formRow('最大会话数', maxSessionsInput, '1～min(4, 节点上限)', true),
-          formRow('最大待配对数', maxPendingInput, '1～设备 maxSessions', true),
-          formRow('最大排队数', maxQueuedInput, '0～设备 maxSessions', true),
-          formRow('带宽上限 (Kbps)', bwInput, '0 表示该层不限；非 0 时 64～100000', false)))),
-      section('3. 登记凭据', h('div', null,
-        notice('在运维终端运行现有 `yeebox-server token new`，原值交给设备保管，网页只录入 SHA-256 摘要。可留空稍后登记为待登记草稿（无法认证）。'),
-        h('div', { class: 'form-grid' },
-          formRow('令牌摘要（tokenHash）', hashInput, '64 位小写十六进制；不接收明文令牌', false),
-          formRow('槽位备注', slotLabelInput, '例如 primary / backup', false)))),
-      section('4. 审核并保存', h('div', null,
-        notice('保存前将进入统一变更预览：展示脱敏差异、影响范围、需重连/待设备配合项与恢复说明。新登记默认禁用，可在上方明确启用。'),
-        formRow('变更原因', reasonInput, '将写入审计记录', true),
-        errBox.node)),
+          formRow('设备名称', nameInput, '可留空自动生成，仅用于管理端辨认', false),
+          formRow('所属组', groupSel, '分组沿用当前管理员的权限范围', false),
+          formRow('标签', tagsInput, '用逗号分隔', false)),
+        notice('提交后将一次性生成并显示设备令牌。复制令牌并粘贴到已联网 ESP32 的「内网穿透 → 设备接入」即可完成绑定；令牌只显示本次响应，之后无法再次查看。'))),
+      section('确认', h('div', null, notice('新设备默认使用域名模式并自动启用。首次绑定前不会开放任何业务；规则与子域名均在 ESP32 上配置。'), errBox.node)),
       h('div', { class: 'toolbar' },
         h('button', { class: 'btn', type: 'button', onClick: () => navigate('/devices') }, '取消'),
-        h('button', { class: 'btn btn-primary', type: 'submit' }, '预览变更')));
+        h('button', { class: 'btn btn-primary', type: 'submit' }, '添加设备并生成令牌')));
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       errBox.clear();
       try {
-        const id = idInput.value.trim();
-        if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(id)) throw new Error('设备 ID 格式不正确（小写字母/数字/_/-，最多 32 字符）');
-        if (!nameInput.value.trim()) throw new Error('请填写显示名称');
-        const ranges = parseRanges(portsInput.value);
-        const sources = parseLines(sourcesInput.value);
-        if (!sources.length) throw new Error('至少填写一个来源 CIDR');
-        const reason = reasonInput.value.trim();
-        if (!reason) throw new Error('请填写变更原因');
-        const slots = [];
-        const hval = hashInput.value.trim();
-        if (hval) {
-          if (!/^[0-9a-f]{64}$/.test(hval)) throw new Error('令牌摘要必须是 64 位小写十六进制');
-          slots.push({ id: 'slot-' + Math.random().toString(16).slice(2, 8), hash: hval, label: slotLabelInput.value.trim(), addedAt: new Date().toISOString() });
-        }
         const device = {
-          id, displayName: nameInput.value.trim(), groupId: groupSel.value, owner: ownerInput.value.trim(),
-          tags: parseCsvList(tagsInput.value), purpose: purposeInput.value.trim(), enabled: enabledInput.checked,
-          expiresAt: expiresFromInput(expiresInput.value), registeredOnly: regOnlyInput.checked,
-          tokenSlots: slots, portRanges: ranges, sourceCidrs: sources,
-          maxRules: Number(maxRulesInput.value), maxSessions: Number(maxSessionsInput.value),
-          maxPending: Number(maxPendingInput.value), maxQueued: Number(maxQueuedInput.value),
-          bandwidthKbps: Number(bwInput.value) || 0,
+          displayName: nameInput.value.trim(), groupId: groupSel.value,
+          tags: parseCsvList(tagsInput.value), purpose: '',
         };
-        await openChangeFlow({ type: 'device.create', reason, device }, { onApplied: (res) => { navigate('/devices'); } });
+        if (!device.displayName) delete device.displayName;
+        await openChangeFlow({ type: 'device.create', reason: '添加设备并签发接入令牌', device }, { onApplied: () => { navigate('/devices'); } });
       } catch (err) { errBox.show(err.message || String(err)); }
     });
     const page = h('div', null,
-      pageHeader({ title: '登记设备', breadcrumb: '设备管理 / 设备列表 / 登记设备', actions: [h('button', { class: 'btn', type: 'button', onClick: () => navigate('/devices') }, '返回设备列表')] }),
+      pageHeader({ title: '添加设备', breadcrumb: '设备管理 / 设备列表 / 添加设备', actions: [h('button', { class: 'btn', type: 'button', onClick: () => navigate('/devices') }, '返回设备列表')] }),
       form);
     return { node: page, realtime: false };
   }
@@ -1729,7 +1659,20 @@
             { danger: type === 'device.disable', confirmLabel: '预览变更' });
         } }, latest.enabled ? '停用' : '启用'));
         actionsWrap.appendChild(h('button', { class: 'btn', type: 'button', onClick: () => openDeviceRenewDrawer(latest, () => load(false)) }, '续期'));
-        actionsWrap.appendChild(h('button', { class: 'btn', type: 'button', onClick: () => openCredentialAddDrawer(latest, () => load(false)) }, '轮换令牌'));
+        actionsWrap.appendChild(h('button', { class: 'btn', type: 'button', onClick: () => askReasonModal('重新签发令牌 · ' + (latest.deviceId || latest.id), '将撤销旧令牌并签发新的设备令牌，当前控制连接会断开等待设备使用新令牌重新认证。新令牌只显示一次。', '', async (reason) => { await openChangeFlow({ type: 'device.credentials.issue', deviceId: latest.id, reason }, { onApplied: () => load(false) }); }) }, '重新签发令牌'));
+        actionsWrap.appendChild(h('button', { class: 'btn', type: 'button', onClick: () => askReasonModal('更换硬件 · ' + latest.id, '将解除旧设备 ID 绑定、撤销旧令牌并签发新令牌；旧会话随之失效。请仅在更换 ESP32 硬件时使用。', '', async (reason) => { await openChangeFlow({ type: 'device.reissue', deviceId: latest.id, reason }, { onApplied: () => load(false) }); }) }, '更换硬件'));
+        if (latest.mode !== 'domain') {
+          actionsWrap.appendChild(h('button', { class: 'btn', type: 'button', onClick: () => askReasonModal('切换为域名模式 · ' + latest.id, '将撤销该设备全部旧入口、旧令牌和旧控制连接，转换为域名模式并签发新令牌；新令牌只显示一次。', '', async (reason) => {
+            const device = {
+              id: latest.id, displayName: latest.displayName, groupId: latest.groupId || '', tags: latest.tags || [],
+              purpose: latest.purpose || '', expiresAt: latest.expiresAt || '', enabled: true, registeredOnly: false,
+              portRanges: latest.portRanges || [], sourceCidrs: latest.sourceCidrs || [], maxRules: latest.maxRules,
+              maxSessions: latest.maxSessions, maxPending: latest.maxPending, maxQueued: latest.maxQueued,
+              bandwidthKbps: latest.bandwidthKbps || 0, mode: 'domain',
+            };
+            await openChangeFlow({ type: 'device.update', deviceId: latest.id, reason, device }, { onApplied: () => load(false) });
+          }, { danger: true, confirmLabel: '预览变更' }) }, '切换为域名模式'));
+        }
       }
       if (canOperate) {
         actionsWrap.appendChild(h('button', { class: 'btn', type: 'button', onClick: () => openActionFlow({ action: 'control.disconnect', targets: [latest.id], title: '断开控制连接 · ' + latest.id, description: '只结束当前控制代，保留授权；设备可能自动重连。不会改写设备规则代次。', danger: true, onDone: () => load(false) }) }, '断开控制连接'));
@@ -1754,17 +1697,18 @@
             ['固件版本', d.firmware || '—（离线或未认证）'],
             ['自报容量', d.capacity ? ('规则 ' + d.capacity.maxRules + ' / 会话 ' + d.capacity.maxSessions + ' / 待配对 ' + d.capacity.maxPending) : '—'],
             ['协商上限', d.negotiatedLimits ? ('规则 ' + d.negotiatedLimits.maxRules + ' / 会话 ' + d.negotiatedLimits.maxSessions + ' / 待配对 ' + d.negotiatedLimits.maxPending + ' / 排队 ' + d.negotiatedLimits.maxQueued) : '—'],
-            ['最近心跳', d.lastHeartbeat ? timeEl(d.lastHeartbeat) : '—'],
+            ['在线状态', statusBadge(CONTROL_STATE, d.controlState)], ['最近上报', d.lastReportedAt ? timeEl(d.lastReportedAt) : '—'], ['规则数', String(d.ruleCount || 0)],
             ['最后关闭原因', d.lastClosedReason ? codeBadge(d.lastClosedReason) : '—'],
           ])),
           h('div', { class: 'panel' }, h('div', { class: 'section-head' }, h('h2', { class: 'section-title' }, '身份与归属')), kvGrid([
-            ['设备 ID', h('span', { class: 'mono' }, d.id)],
+            ['设备 ID（上报）', d.deviceId ? h('span', { class: 'mono' }, d.deviceId) : badge('待绑定', 'blue')],
+            ['管理编号', h('span', { class: 'mono' }, d.id)],
             ['显示名称', d.displayName],
             ['所属组', d.groupName || '未分组'],
-            ['负责人', d.owner || '—'],
             ['用途', d.purpose || '—'],
             ['标签', chips(d.tags)],
-            ['模式', d.registeredOnly ? badge('仅已登记入口', 'blue') : badge('兼容旧规则', 'orange')],
+            ['模式', d.mode === 'domain' ? badge('域名接入', 'blue') : badge('兼容旧模式', 'orange')],
+            ['绑定时间', d.boundAt ? timeEl(d.boundAt) : '—'],
             ['有效期', d.expiresAt ? timeEl(d.expiresAt) : '长期有效'],
             ['创建 / 更新', h('span', null, timeEl(d.createdAt), ' / ', timeEl(d.updatedAt))],
           ]))));
@@ -1772,15 +1716,22 @@
           contentWrap.appendChild(notice('当前存在 ' + d.failedCount + ' 条失败规则' + (d.unregisteredRuleCount ? '，以及 ' + d.unregisteredRuleCount + ' 条未登记规则' : '') + '。请查看“入口与规则”或运行故障诊断。', 'warning'));
         }
       } else if (activeTab === 'auth') {
+        const authRows = d.mode === 'domain' ? [
+          ['接入模式', badge('域名模式（固定 link.pubapp.dev:7443）', 'blue')],
+          ['设备 ID（上报）', d.deviceId ? h('span', { class: 'mono' }, d.deviceId) : badge('待绑定', 'blue')],
+          ['最大规则数', d.maxRules], ['最大会话数', d.maxSessions], ['最大待配对数', d.maxPending],
+          ['最大排队数', d.maxQueued], ['带宽上限', d.bandwidthKbps === 0 ? '不限' : d.bandwidthKbps + ' Kbps'],
+          ['说明', '域名模式下规则不限制访问来源，也不占用公网端口'],
+        ] : [
+          ['授权端口段', formatRangesText(d.portRanges)],
+          ['允许来源 CIDR', h('div', { class: 'chips' }, (d.sourceCidrs || []).map((s) => h('span', { class: 'chip mono' }, s)))],
+          ['最大规则数', d.maxRules], ['最大会话数', d.maxSessions], ['最大待配对数', d.maxPending],
+          ['最大排队数', d.maxQueued], ['带宽上限', d.bandwidthKbps === 0 ? '不限' : d.bandwidthKbps + ' Kbps'],
+          ['仅已登记入口', d.registeredOnly ? '是' : '否（允许设备策略内的未登记规则）'],
+        ];
         contentWrap.appendChild(h('div', { class: 'panel section' }, h('div', { class: 'section-head' }, h('h2', { class: 'section-title' }, '授权范围'),
-          h('div', { class: 'inline-fields' }, h('button', { class: 'btn btn-sm', type: 'button', onClick: () => navigate('/access') }, '查看来源策略'), h('button', { class: 'btn btn-sm', type: 'button', onClick: () => navigate('/limits') }, '容量与限速'))),
-          kvGrid([
-            ['授权端口段', formatRangesText(d.portRanges)],
-            ['允许来源 CIDR', h('div', { class: 'chips' }, (d.sourceCidrs || []).map((s) => h('span', { class: 'chip mono' }, s)))],
-            ['最大规则数', d.maxRules], ['最大会话数', d.maxSessions], ['最大待配对数', d.maxPending],
-            ['最大排队数', d.maxQueued], ['带宽上限', d.bandwidthKbps === 0 ? '不限' : d.bandwidthKbps + ' Kbps'],
-            ['仅已登记入口', d.registeredOnly ? '是' : '否（允许设备策略内的未登记规则）'],
-          ])));
+          d.mode === 'domain' ? null : h('div', { class: 'inline-fields' }, h('button', { class: 'btn btn-sm', type: 'button', onClick: () => navigate('/access') }, '查看来源策略'), h('button', { class: 'btn btn-sm', type: 'button', onClick: () => navigate('/limits') }, '容量与限速'))),
+          kvGrid(authRows)));
         const slotCols = [
           { label: '槽位', render: (s) => h('span', { class: 'mono' }, s.id) },
           { label: '备注', render: (s) => s.label || '—' },
@@ -1793,26 +1744,44 @@
           } }, '移除槽位') : '—' },
         ];
         contentWrap.appendChild(h('div', { class: 'panel section' }, h('div', { class: 'section-head' }, h('h2', { class: 'section-title' }, '凭据槽位（1～2 个）'),
-          canManage ? h('button', { class: 'btn btn-sm', type: 'button', onClick: () => openCredentialAddDrawer(latest, () => load(false)) }, '添加备用摘要') : null),
+          canManage ? h('button', { class: 'btn btn-sm', type: 'button', onClick: () => askReasonModal('重新签发令牌 · ' + (latest.deviceId || latest.id), '将撤销旧令牌并签发新的设备令牌，当前控制连接会断开等待设备使用新令牌重新认证。新令牌只显示一次。', '', async (reason) => { await openChangeFlow({ type: 'device.credentials.issue', deviceId: latest.id, reason }, { onApplied: () => load(false) }); }) }, '重新签发令牌') : null),
           dataTable(slotCols, d.credentialSlots || [], { empty: '尚未登记任何凭据（待登记草稿无法认证）' }),
           h('div', { class: 'small muted section' }, '轮换流程：加入备用摘要 → 设备本地改填新原值并重连 → 确认当前连接使用新槽位 → 删除旧槽位。')));
       } else if (activeTab === 'entries') {
-        const entryCols = [
-          { label: '入口', render: (e) => e.name }, { label: '规则 ID', render: (e) => h('span', { class: 'mono' }, e.ruleId) },
-          { label: '端口', render: (e) => String(e.remotePort) }, { label: '来源', render: (e) => (e.allowedSources || []).join(', ') || '继承' },
-          { label: '状态', render: (e) => e.paused ? badge('暂停接入', 'orange') : badge('计划/有效', 'blue') },
-        ];
-        contentWrap.appendChild(h('div', { class: 'panel section' }, h('div', { class: 'section-head' }, h('h2', { class: 'section-title' }, '公网入口'), h('button', { class: 'btn btn-sm', type: 'button', onClick: () => navigate('/entries', { deviceId: d.id }) }, '管理入口')),
-          dataTable(entryCols, d.entries || [], { empty: '该设备尚未预约入口' })));
-        const ruleCols = [
-          { label: '规则 ID', render: (r) => h('span', { class: 'mono' }, r.ruleId) }, { label: 'rev / gen', render: (r) => r.rev + ' / ' + r.gen },
-          { label: '端口', render: (r) => String(r.remotePort) }, { label: '来源', render: (r) => (r.allowedSources || []).join(', ') || '—' },
-          { label: '并发/空闲/带宽', render: (r) => r.maxSessions + ' / ' + r.idleTimeoutSec + 's / ' + (r.bandwidthKbps || 0) + 'Kbps' },
-          { label: '节点结果', render: (r) => codeBadge(r.code) }, { label: '绑定端口', render: (r) => r.boundPort || '—' },
-          { label: '监听', render: (r) => r.listenerStarted ? badge('已启动', 'green') : badge('未启动', 'red') },
-        ];
-        contentWrap.appendChild(h('div', { class: 'panel section' }, h('h2', { class: 'section-title section' }, '设备上报规则实况'),
-          dataTable(ruleCols, d.rules || [], { empty: '设备尚未上报规则快照（可能离线或尚未同步）' })));
+        if (d.mode === 'domain') {
+          const ruleCols = [
+            { label: '规则 ID', render: (r) => h('span', { class: 'mono' }, r.ruleId) },
+            { label: '类型', render: (r) => badge((r.serviceType || 'tcp').toUpperCase(), 'blue') },
+            { label: '子域名前缀', render: (r) => h('span', { class: 'mono' }, r.subdomain || '自动分配') },
+            { label: 'HTTPS 地址', render: (r) => {
+              const addr = r.httpsAddress || (r.publicHost ? 'https://' + r.publicHost : '');
+              return addr ? h('div', { class: 'inline-fields' }, h('span', { class: 'mono small' }, addr), copyButton(addr, '复制')) : h('span', { class: 'muted' }, '待同步');
+            } },
+            { label: '节点结果', render: (r) => codeBadge(r.code) },
+            { label: '状态', render: (r) => r.paused ? badge('已暂停', 'orange') : (r.code === 'OK' ? badge('已发布', 'green') : badge('未发布', 'orange')) },
+            { label: '并发/空闲/带宽', render: (r) => r.maxSessions + ' / ' + r.idleTimeoutSec + 's / ' + (r.bandwidthKbps || 0) + 'Kbps' },
+            { label: '操作', render: (r) => canManage || canOperate ? h('button', { class: 'btn btn-sm', type: 'button', onClick: () => askReasonModal((r.paused ? '恢复域名规则 · ' : '暂停域名规则 · ') + r.ruleId, r.paused ? '恢复后重新允许新接入。' : '暂停后新连接将被拒绝，活动连接默认继续。', '', async (reason) => { await openChangeFlow({ type: r.paused ? 'domain.resume' : 'domain.pause', deviceId: d.id, ruleId: r.ruleId, reason }, { onApplied: () => load(false) }); }) }, r.paused ? '恢复' : '暂停') : '—' },
+          ];
+          contentWrap.appendChild(h('div', { class: 'panel section' }, h('h2', { class: 'section-title section' }, '设备上报域名规则'),
+            dataTable(ruleCols, d.rules || [], { empty: '设备尚未上报规则快照（可能离线或尚未同步）' })));
+        } else {
+          const entryCols = [
+            { label: '入口', render: (e) => e.name }, { label: '规则 ID', render: (e) => h('span', { class: 'mono' }, e.ruleId) },
+            { label: '端口', render: (e) => String(e.remotePort) }, { label: '来源', render: (e) => (e.allowedSources || []).join(', ') || '继承' },
+            { label: '状态', render: (e) => e.paused ? badge('暂停接入', 'orange') : badge('计划/有效', 'blue') },
+          ];
+          contentWrap.appendChild(h('div', { class: 'panel section' }, h('div', { class: 'section-head' }, h('h2', { class: 'section-title' }, '公网入口'), h('button', { class: 'btn btn-sm', type: 'button', onClick: () => navigate('/entries', { deviceId: d.id }) }, '管理入口')),
+            dataTable(entryCols, d.entries || [], { empty: '该设备尚未预约入口' })));
+          const ruleCols = [
+            { label: '规则 ID', render: (r) => h('span', { class: 'mono' }, r.ruleId) }, { label: 'rev / gen', render: (r) => r.rev + ' / ' + r.gen },
+            { label: '端口', render: (r) => String(r.remotePort) }, { label: '来源', render: (r) => (r.allowedSources || []).join(', ') || '—' },
+            { label: '并发/空闲/带宽', render: (r) => r.maxSessions + ' / ' + r.idleTimeoutSec + 's / ' + (r.bandwidthKbps || 0) + 'Kbps' },
+            { label: '节点结果', render: (r) => codeBadge(r.code) }, { label: '绑定端口', render: (r) => r.boundPort || '—' },
+            { label: '监听', render: (r) => r.listenerStarted ? badge('已启动', 'green') : badge('未启动', 'red') },
+          ];
+          contentWrap.appendChild(h('div', { class: 'panel section' }, h('h2', { class: 'section-title section' }, '设备上报规则实况'),
+            dataTable(ruleCols, d.rules || [], { empty: '设备尚未上报规则快照（可能离线或尚未同步）' })));
+        }
       } else if (activeTab === 'sessions') {
         const cols = [
           { label: '编号', render: (s) => h('span', { class: 'mono small' }, s.ref) },
@@ -1845,6 +1814,7 @@
       }
     }
     function renderAll() {
+      renderHead();
       renderActions();
       renderTabs();
       renderTab();
@@ -1867,7 +1837,7 @@
       if (wrap) { wrap.replaceWith(actionsWrap); }
     }
     const page = h('div', null, titleArea, tabBar, contentWrap);
-    renderHead(); renderAll();
+    renderAll();
     return {
       node: page, sampled: new Date().toISOString(),
       refresh: async (o) => { await load(o && o.poll); },
@@ -1914,10 +1884,10 @@
   }
   function openDeviceEditDrawer(d, onDone) {
     const displayName = textInput({ value: d.displayName });
-    const owner = textInput({ value: d.owner || '' });
     const tags = textInput({ value: (d.tags || []).join(', ') });
     const purpose = textInput({ value: d.purpose || '' });
     const expires = h('input', { class: 'input', type: 'datetime-local', value: toLocalInput(d.expiresAt) });
+    const isDomain = d.mode === 'domain';
     const regOnly = h('input', { type: 'checkbox', checked: !!d.registeredOnly });
     const ports = textArea({ rows: 3 }); ports.value = rangesToText(d.portRanges);
     const sources = textArea({ rows: 3 }); sources.value = listToText(d.sourceCidrs);
@@ -1928,16 +1898,17 @@
     const bw = h('input', { class: 'input', type: 'number', min: 0, max: 100000, value: String(d.bandwidthKbps || 0) });
     const reasonInput = textArea({ placeholder: '修改原因（必填）', rows: 2 });
     openDrawer({
-      title: '编辑设备授权 · ' + d.id, full: true, submitLabel: '预览变更',
+      title: '编辑设备 · ' + d.id, full: true, submitLabel: '预览变更',
       body: [
-        notice('修改端口段、来源 CIDR、并发、排队或带宽会触发该设备控制连接撤销，等待设备重新认证和同步；预览会列出影响会话。'),
+        notice(isDomain ? '域名模式设备的规则与子域名在 ESP32 本地配置。修改配额或资料可能导致设备重新协商。' : '修改端口段、来源 CIDR、并发、排队或带宽会触发该设备控制连接撤销，等待设备重新认证和同步。'),
         h('div', { class: 'form-grid' },
-          formRow('显示名称', displayName, '', true), formRow('负责人', owner, '', false),
+          formRow('显示名称', displayName, '', true),
           formRow('标签', tags, '逗号分隔', false), formRow('用途', purpose, '', false),
           formRow('有效期至', expires, '', false)),
-        formRow('规则模式', checkboxRow('仅允许已登记入口', d.registeredOnly, { onchange: (e) => { regOnly.checked = e.target.checked; } }), '', false),
+        isDomain ? null : formRow('规则模式', checkboxRow('仅允许已登记入口', d.registeredOnly, { onchange: (e) => { regOnly.checked = e.target.checked; } }), '', false),
+        isDomain ? null : h('div', { class: 'form-grid' },
+          formRow('设备端口段', ports, '每行 lo-hi，1～8 段', true), formRow('来源 CIDR', sources, '每行一个，1～8 段', true)),
         h('div', { class: 'form-grid' },
-          formRow('设备端口段', ports, '每行 lo-hi，1～8 段', true), formRow('来源 CIDR', sources, '每行一个，1～8 个', true),
           formRow('最大规则数', maxRules, '', true), formRow('最大会话数', maxSessions, '', true),
           formRow('最大待配对数', maxPending, '', true), formRow('最大排队数', maxQueued, '', true),
           formRow('带宽上限 (Kbps)', bw, '0 表示不限', false)),
@@ -1945,13 +1916,17 @@
       onSubmit: async (c) => {
         const reason = reasonInput.value.trim(); if (!reason) throw new Error('请填写变更原因');
         const device = {
-          id: d.id, displayName: displayName.value.trim() || d.id, groupId: d.groupId || '', owner: owner.value.trim(),
+          id: d.id, displayName: displayName.value.trim() || d.displayName || d.id, groupId: d.groupId || '',
           tags: parseCsvList(tags.value), purpose: purpose.value.trim(), expiresAt: expiresFromInput(expires.value),
-          registeredOnly: regOnly.checked, tokenSlots: [], portRanges: parseRanges(ports.value),
-          sourceCidrs: parseLines(sources.value), maxRules: Number(maxRules.value), maxSessions: Number(maxSessions.value),
+          registeredOnly: isDomain ? false : regOnly.checked, tokenSlots: [],
+          maxRules: Number(maxRules.value), maxSessions: Number(maxSessions.value),
           maxPending: Number(maxPending.value), maxQueued: Number(maxQueued.value), bandwidthKbps: Number(bw.value) || 0,
         };
-        if (!device.sourceCidrs.length) throw new Error('至少填写一个来源 CIDR');
+        if (!isDomain) {
+          device.portRanges = parseRanges(ports.value);
+          device.sourceCidrs = parseLines(sources.value);
+          if (!device.sourceCidrs.length) throw new Error('至少填写一个来源 CIDR');
+        }
         c.dirty = false; state.formDirty = false;
         await openChangeFlow({ type: 'device.update', deviceId: d.id, reason, device }, { drawer: c, reopenOnCancel: true, onApplied: onDone });
       },
@@ -2139,7 +2114,7 @@
     ['status', 'deviceId', 'q', 'cursor'].forEach((k) => { if (query[k]) params.set(k, query[k]); });
     params.set('limit', '50');
     const [data, devData] = await Promise.all([api('GET', '/entries?' + params.toString()), api('GET', '/devices?limit=100').catch(() => ({ items: [] }))]);
-    const devices = devData.items || [];
+    const devices = (devData.items || []).filter((d) => d.mode !== 'domain');
     const canManage = !!(state.capabilities && state.capabilities.permissions.manageDevices);
     const canOperate = !!(state.capabilities && state.capabilities.permissions.operate);
     let current = data;
@@ -2289,8 +2264,9 @@
     const [data, devData] = await Promise.all([api('GET', '/rules?' + params.toString()), api('GET', '/devices?limit=100').catch(() => ({ items: [] }))]);
     const devices = devData.items || [];
     const rowsWrap = h('div'), pagerWrap = h('div');
-    const devSel = selectInput([{ value: '', label: '全部设备' }].concat(devices.map((d) => ({ value: d.id, label: d.displayName + ' (' + d.id + ')', selected: query.deviceId === d.id }))));
-    const codeSel = selectInput([{ value: '', label: '全部结果' }, { value: 'OK', label: 'OK' }, { value: 'PORT_IN_USE', label: 'PORT_IN_USE' }, { value: 'PORT_DENIED', label: 'PORT_DENIED' }, { value: 'ACL_DENIED', label: 'ACL_DENIED' }, { value: 'LISTENER_FAILED', label: 'LISTENER_FAILED' }, { value: 'QUOTA_EXCEEDED', label: 'QUOTA_EXCEEDED' }].map((o) => Object.assign(o, { selected: query.code === o.value })));
+    const devSel = selectInput([{ value: '', label: '全部设备' }].concat(devices.map((d) => ({ value: d.id, label: d.displayName + ' (' + (d.deviceId || d.id) + ')', selected: query.deviceId === d.id }))));
+    const canOperate = !!(state.capabilities && state.capabilities.permissions.operate);
+    const codeSel = selectInput([{ value: '', label: '全部结果' }, { value: 'OK', label: 'OK' }, { value: 'DOMAIN_INVALID', label: 'DOMAIN_INVALID' }, { value: 'DOMAIN_IN_USE', label: 'DOMAIN_IN_USE' }, { value: 'DOMAIN_ALLOC_FAILED', label: 'DOMAIN_ALLOC_FAILED' }, { value: 'PORT_IN_USE', label: 'PORT_IN_USE' }, { value: 'PORT_DENIED', label: 'PORT_DENIED' }, { value: 'ACL_DENIED', label: 'ACL_DENIED' }, { value: 'LISTENER_FAILED', label: 'LISTENER_FAILED' }, { value: 'QUOTA_EXCEEDED', label: 'QUOTA_EXCEEDED' }].map((o) => Object.assign(o, { selected: query.code === o.value })));
     const filterForm = h('form', { class: 'filters', novalidate: true }, filterField('设备', devSel), filterField('结果码', codeSel),
       h('button', { class: 'btn btn-primary', type: 'submit' }, '查询'), h('button', { class: 'btn', type: 'button', onClick: () => navigate('/rules') }, '重置'));
     filterForm.addEventListener('submit', (e) => { e.preventDefault(); navigate('/rules', { deviceId: devSel.value, code: codeSel.value }); });
@@ -2298,18 +2274,15 @@
     function render(d) {
       const cols = [
         { label: '设备 / 规则', render: (r) => h('div', null, h('strong', null, r.deviceId), h('div', { class: 'mono small' }, r.ruleId)) },
+        { label: '类型 / 地址', render: (r) => r.domain ? h('div', null, badge((r.serviceType || 'tcp').toUpperCase(), 'blue'), h('div', { class: 'mono small' }, r.httpsAddress || '待发布'), r.httpsAddress ? copyButton(r.httpsAddress, '复制') : null) : h('div', null, badge('TCP', 'gray'), h('div', { class: 'mono small' }, ':' + r.remotePort + (r.boundPort ? ' → ' + r.boundPort : ''))) },
         { label: 'rev / gen', render: (r) => r.rev + ' / ' + r.gen },
-        { label: '端口', render: (r) => r.remotePort + (r.boundPort ? ' → ' + r.boundPort : '') },
-        { label: '允许来源', render: (r) => (r.allowedSources && r.allowedSources.length) ? chips(r.allowedSources) : '—' },
         { label: '并发 / 空闲 / 带宽', render: (r) => r.maxSessions + ' / ' + r.idleTimeoutSec + 's / ' + (r.bandwidthKbps || 0) + 'Kbps' },
-        { label: '节点结果', render: (r) => codeBadge(r.code) },
-        { label: '监听', render: (r) => r.listenerStarted ? badge('已启动', 'green') : badge('未启动', 'red') },
-        { label: '入口授权', render: (r) => { const a = authLabel[r.authorization] || [r.authorization || '—', 'gray']; return h('div', null, badge(a[0], a[1]), r.entryName ? h('div', { class: 'small' }, h('a', { href: '#/entries/' + encodeURIComponent(r.entryId), onClick: (e) => { e.preventDefault(); navigate('/entries/' + encodeURIComponent(r.entryId)); } }, r.entryName)) : null); } },
+        { label: '状态', render: (r) => h('div', { class: 'inline-fields' }, codeBadge(r.code), r.domain ? (r.code === 'OK' ? badge('已发布', 'green') : badge('未发布', 'orange')) : (r.listenerStarted ? badge('已启动', 'green') : badge('未启动', 'red')), r.paused ? badge('已暂停', 'orange') : null) },
         { label: '活动会话', render: (r) => r.activeSessions + (r.queued ? ' (+' + r.queued + ' 排队)' : '') },
-        { label: '节点判定', secondary: true, render: (r) => r.nodeDecision ? (r.nodeDecision.allowed ? badge('允许', 'green') : badge(r.nodeDecision.code || '拒绝', 'red') + ' ' + (r.nodeDecision.reason || '')) : '—' },
         { label: '操作', render: (r) => h('div', { class: 'cell-actions' },
+          r.domain && (canOperate || (state.capabilities && state.capabilities.permissions.manageDevices)) ? h('button', { class: 'btn btn-sm', type: 'button', onClick: () => askReasonModal((r.paused ? '恢复域名规则 · ' : '暂停域名规则 · ') + r.ruleId, r.paused ? '恢复后重新允许新接入。' : '暂停后新连接将被拒绝，活动连接默认继续。', '', async (reason) => { await openChangeFlow({ type: r.paused ? 'domain.resume' : 'domain.pause', deviceId: r.deviceId, ruleId: r.ruleId, reason }, { onApplied: () => load(false) }); }) }, r.paused ? '恢复' : '暂停') : null,
           h('button', { class: 'btn btn-sm', type: 'button', onClick: () => navigate('/diagnostics', { targetType: 'rule', target: r.deviceId + '/' + r.ruleId }) }, '诊断'),
-          r.entryId ? h('button', { class: 'btn btn-sm', type: 'button', onClick: () => navigate('/entries/' + encodeURIComponent(r.entryId)) }, '查看入口') : null) },
+          (!r.domain && r.entryId) ? h('button', { class: 'btn btn-sm', type: 'button', onClick: () => navigate('/entries/' + encodeURIComponent(r.entryId)) }, '查看入口') : null) },
       ];
       setKids(rowsWrap, dataTable(cols, d.items || [], { empty: '暂无规则上报（设备离线或尚未同步）' }));
       setKids(pagerWrap, pagerBar(d.total, d.nextCursor, !!query.cursor, (next) => navigate('/rules', Object.assign({}, query, { cursor: next })), () => history.back()));
@@ -2329,7 +2302,7 @@
     ['port', 'range', 'pool', 'status', 'deviceId', 'cursor'].forEach((k) => { if (query[k]) params.set(k, query[k]); });
     params.set('limit', '100');
     const [data, poolsData, devData] = await Promise.all([api('GET', '/ports?' + params.toString()), api('GET', '/port-pools').catch(() => ({ items: [] })), api('GET', '/devices?limit=100').catch(() => ({ items: [] }))]);
-    const pools = poolsData.items || [], devices = devData.items || [];
+    const pools = poolsData.items || [], devices = (devData.items || []).filter((d) => d.mode !== 'domain');
     const rowsWrap = h('div'), pagerWrap = h('div');
     const portInput = textInput({ value: query.port || '', placeholder: '如 18080', inputmode: 'numeric' });
     const rangeInput = textInput({ value: query.range || '', placeholder: '如 18080-18099' });
@@ -2945,7 +2918,7 @@
         notice('节点策略受主机硬上限约束；节点自定义保留端口不得覆盖主机强制保留项。修改将作为统一变更预览并要求确认与重新验证身份。'),
         h('div', { class: 'form-grid' },
           formRow('节点名称', displayName, '', true), formRow('环境标识', environment, '', false),
-          formRow('负责人', owner, '', false), formRow('展示域名', domain, '只影响展示，不会修改 DNS', false),
+          formRow('负责人', owner, '', false), formRow('展示域名', domain, '只影响展示，不影响业务域名后缀 link.pubapp.dev 或 DNS', false),
           formRow('默认时区', timezone, '', false), formRow('模式/审批', checkboxRow('启用双人审批（生效后所有变更需他人批准）', n.twoPersonApproval, { onchange: (e) => { twoPerson.checked = e.target.checked; } }), '', false)),
         h('div', { class: 'form-grid-3' },
           formRow('maxSessions', maxSessions, '1～1024，不超过主机硬上限', true), formRow('maxPending', maxPending, '1～maxSessions', true),

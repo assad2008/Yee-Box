@@ -318,6 +318,20 @@ static int tcp_connect_ip(const char *ip, int port, int timeout_ms, char code[32
     return fd;
 }
 
+/* Allow the rule target test to reach this device's own management server on
+ * port 443 (loopback or current STA address) when exposing the web UI. */
+static bool nt_self_management_target(const char *ip, int port)
+{
+    if (port != 443 && port != YB_MGMT_LOCAL_HTTP_PORT) return false;
+    uint32_t addr = 0;
+    if (!ip4_u32(ip, &addr)) return false;
+    if (addr == 0x7F000001u) return true;
+    char sta_ip[16] = {0}, prefix[20] = {0};
+    if (s_net_provider) s_net_provider(sta_ip, sizeof(sta_ip), prefix, sizeof(prefix), s_net_arg);
+    uint32_t self = 0;
+    return sta_ip[0] && ip4_u32(sta_ip, &self) && addr == self;
+}
+
 bool net_tools_test_target(const char *host, int port, int timeout_ms,
                            bool *reachable, char *code, size_t code_sz,
                            uint32_t *duration_ms)
@@ -338,7 +352,8 @@ bool net_tools_test_target(const char *host, int port, int timeout_ms,
     }
     char chosen[16] = {0};
     for (int i = 0; i < n; i++) {
-        if (net_tools_ip_in_scope(addrs[i], NULL, 0)) {
+        if (net_tools_ip_in_scope(addrs[i], NULL, 0) ||
+            nt_self_management_target(addrs[i], port)) {
             strlcpy(chosen, addrs[i], sizeof(chosen));
             break;
         }

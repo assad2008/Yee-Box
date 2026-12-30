@@ -127,6 +127,49 @@ func (e *Engine) AuthorizeRule(deviceID, ruleID string, port int, now time.Time)
 	return RuleDecision{Allowed: true, Reason: "entry_registered", Entry: &cp}
 }
 
+// AuthorizeDomainRule checks node-side device authorization for a domain-mode
+// rule. Domain rules do not reserve ports or require entries.
+func (e *Engine) AuthorizeDomainRule(deviceID, ruleID string, now time.Time) RuleDecision {
+	d := e.devices[deviceID]
+	if d == nil {
+		return RuleDecision{Code: "DOMAIN_INVALID", Reason: "device_unknown"}
+	}
+	if !d.IsDomain() {
+		return RuleDecision{Code: "DOMAIN_INVALID", Reason: "device_not_domain_mode"}
+	}
+	if !d.Enabled {
+		return RuleDecision{Code: "DOMAIN_ALLOC_FAILED", Reason: "device_disabled"}
+	}
+	if d.ExpiresAt != "" {
+		if t, err := ParseTime(d.ExpiresAt); err == nil && !t.IsZero() && !now.Before(t) {
+			return RuleDecision{Code: "DOMAIN_ALLOC_FAILED", Reason: "device_expired"}
+		}
+	}
+	return RuleDecision{Allowed: true, Reason: "domain_device"}
+}
+
+// CheckDomainAdmission is the runtime admission check for a domain-mode rule.
+// It keeps device disabled/expiry, maintenance, rule pause and quota checks
+// while deliberately ignoring visitor IP/CIDR source restrictions.
+func (e *Engine) CheckDomainAdmission(deviceID, ruleID string, paused bool, now time.Time) (bool, string) {
+	d := e.devices[deviceID]
+	if d == nil || !d.Enabled || !d.IsDomain() {
+		return false, "DEVICE_UNAVAILABLE"
+	}
+	if d.ExpiresAt != "" {
+		if t, err := ParseTime(d.ExpiresAt); err == nil && !t.IsZero() && !now.Before(t) {
+			return false, "DEVICE_EXPIRED"
+		}
+	}
+	if paused {
+		return false, "RULE_PAUSED"
+	}
+	if active, _ := e.activeMaintenance(deviceID, "", now); active {
+		return false, "MAINTENANCE"
+	}
+	return true, ""
+}
+
 // EntryAllowedSources returns the entry's configured source whitelist (empty
 // means the rule/device sources apply unchanged).
 func (e *Engine) EntryAllowedSources(deviceID, ruleID string) []string {

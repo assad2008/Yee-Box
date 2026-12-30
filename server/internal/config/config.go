@@ -31,9 +31,16 @@ const (
 	MaxConfigBytes = 1 << 20
 )
 
+const (
+	ModeLegacy = "legacy"
+	ModeDomain = "domain"
+)
+
 // Device is one authorized device entry.
 type Device struct {
 	ID            string   `json:"id"`
+	InternalID    string   `json:"internalId,omitempty"`
+	Mode          string   `json:"mode,omitempty"`
 	Enabled       bool     `json:"enabled"`
 	TokenHashes   []string `json:"tokenHashes"`
 	PortRanges    [][2]int `json:"portRanges"`
@@ -46,6 +53,9 @@ type Device struct {
 
 	sourcePrefixes []netip.Prefix
 }
+
+// IsDomain reports whether this device uses the domain-mode protocol.
+func (d *Device) IsDomain() bool { return d != nil && d.Mode == ModeDomain }
 
 // AuthorizedPort reports whether port is inside one of the device's port
 // ranges (inclusive).
@@ -92,6 +102,8 @@ type Config struct {
 	CertFile       string
 	KeyFile        string
 	PolicyFile     string
+	BusinessListen string
+	UpstreamCAFile string
 	ReservedPorts  []int
 	MaxSessions    int
 	MaxPending     int
@@ -102,15 +114,36 @@ type Config struct {
 	// Derived fields.
 	ListenAddr     netip.AddrPort
 	PublicBindAddr netip.Addr
+	BusinessAddr   netip.AddrPort
 	ReservedSet    map[int]struct{}
 	Certificate    *tls.Certificate
 
-	devicesByID map[string]*Device
+	devicesByID       map[string]*Device
+	devicesByHash     map[string]*Device
+	devicesByInternal map[string]*Device
 }
 
 // Device looks up a device by id.
 func (c *Config) Device(id string) (*Device, bool) {
 	d, ok := c.devicesByID[id]
+	return d, ok
+}
+
+// DeviceByTokenHash locates a device by a configured SHA-256 token digest.
+func (c *Config) DeviceByTokenHash(hash string) (*Device, bool) {
+	if c == nil {
+		return nil, false
+	}
+	d, ok := c.devicesByHash[hash]
+	return d, ok
+}
+
+// DeviceByInternalID locates a device by its stable server-side internal id.
+func (c *Config) DeviceByInternalID(internalID string) (*Device, bool) {
+	if c == nil || internalID == "" {
+		return nil, false
+	}
+	d, ok := c.devicesByInternal[internalID]
 	return d, ok
 }
 
@@ -129,7 +162,10 @@ func (c *Config) ReservesPort(port int) bool {
 	if _, ok := c.ReservedSet[port]; ok {
 		return true
 	}
-	return port == int(c.ListenAddr.Port())
+	if port == int(c.ListenAddr.Port()) {
+		return true
+	}
+	return c.BusinessAddr.Port() != 0 && port == int(c.BusinessAddr.Port())
 }
 
 type configWire struct {
@@ -138,6 +174,8 @@ type configWire struct {
 	CertFile       *string       `json:"certFile"`
 	KeyFile        *string       `json:"keyFile"`
 	PolicyFile     *string       `json:"policyFile"`
+	BusinessListen *string       `json:"businessListen"`
+	UpstreamCAFile *string       `json:"upstreamCaFile"`
 	ReservedPorts  *[]int        `json:"reservedPorts"`
 	MaxSessions    *int          `json:"maxSessions"`
 	MaxPending     *int          `json:"maxPending"`
@@ -148,6 +186,8 @@ type configWire struct {
 
 type deviceWire struct {
 	ID            *string   `json:"id"`
+	InternalID    *string   `json:"internalId"`
+	Mode          *string   `json:"mode"`
 	Enabled       *bool     `json:"enabled"`
 	TokenHashes   *[]string `json:"tokenHashes"`
 	PortRanges    *[][]int  `json:"portRanges"`
@@ -243,18 +283,30 @@ func parse(data []byte, managed bool) (*Config, error) {
 	if w.PolicyFile != nil {
 		policyFile = *w.PolicyFile
 	}
+	businessListen := ""
+	if w.BusinessListen != nil {
+		businessListen = *w.BusinessListen
+	}
+	upstreamCA := ""
+	if w.UpstreamCAFile != nil {
+		upstreamCA = *w.UpstreamCAFile
+	}
 	cfg := &Config{
-		Listen:         listen,
-		PublicBind:     publicBind,
-		CertFile:       certFile,
-		KeyFile:        keyFile,
-		PolicyFile:     policyFile,
-		MaxSessions:    maxSessions,
-		MaxPending:     maxPending,
-		MaxQueued:      maxQueued,
-		QueueTimeoutMs: queueTimeoutMs,
-		ReservedSet:    make(map[int]struct{}),
-		devicesByID:    make(map[string]*Device),
+		Listen:            listen,
+		PublicBind:        publicBind,
+		CertFile:          certFile,
+		KeyFile:           keyFile,
+		PolicyFile:        policyFile,
+		BusinessListen:    businessListen,
+		UpstreamCAFile:    upstreamCA,
+		MaxSessions:       maxSessions,
+		MaxPending:        maxPending,
+		MaxQueued:         maxQueued,
+		QueueTimeoutMs:    queueTimeoutMs,
+		ReservedSet:       make(map[int]struct{}),
+		devicesByID:       make(map[string]*Device),
+		devicesByHash:     make(map[string]*Device),
+		devicesByInternal: make(map[string]*Device),
 	}
 	if policyFile != "" {
 		if w.Devices != nil {
@@ -300,6 +352,21 @@ func parse(data []byte, managed bool) (*Config, error) {
 	}
 	for i := range cfg.Devices {
 		cfg.devicesByID[cfg.Devices[i].ID] = &cfg.Devices[i]
+		if cfg.Devices[i].InternalID != "" {
+			if _, dup := cfg.devicesByInternal[cfg.Devices[i].InternalID]; dup {
+				return nil, fmt.Errorf("devices[%d](%s): duplicate internalId", i, cfg.Devices[i].ID)
+			}
+			cfg.devicesByInternal[cfg.Devices[i].InternalID] = &cfg.Devices[i]
+		}
+		for _, h := range cfg.Devices[i].TokenHashes {
+			if h == strings.Repeat("0", 64) {
+				continue // sentinel digest for token-less drafts
+			}
+			if _, dup := cfg.devicesByHash[h]; dup {
+				return nil, fmt.Errorf("devices[%d](%s): duplicate token hash", i, cfg.Devices[i].ID)
+			}
+			cfg.devicesByHash[h] = &cfg.Devices[i]
+		}
 	}
 	if err := checkDescriptorBudget(cfg); err != nil {
 		return nil, err
@@ -349,6 +416,22 @@ func (c *Config) validateTopLevel(reserved []int) error {
 	if c.QueueTimeoutMs < 0 || c.QueueTimeoutMs > 2000 {
 		return fmt.Errorf("queueTimeoutMs: %d out of range 0..2000", c.QueueTimeoutMs)
 	}
+	if c.BusinessListen != "" {
+		bp, err := parseListen(c.BusinessListen)
+		if err != nil {
+			return fmt.Errorf("businessListen: %v", err)
+		}
+		if !bp.Addr().IsLoopback() {
+			return fmt.Errorf("businessListen: must be a loopback IPv4 address")
+		}
+		if bp.Port() == c.ListenAddr.Port() {
+			return fmt.Errorf("businessListen: conflicts with access listen port")
+		}
+		c.BusinessAddr = bp
+	}
+	if c.UpstreamCAFile != "" && (len(c.UpstreamCAFile) > 4096 || c.UpstreamCAFile != strings.TrimSpace(c.UpstreamCAFile)) {
+		return fmt.Errorf("upstreamCaFile: invalid path")
+	}
 	return nil
 }
 
@@ -386,6 +469,26 @@ func (c *Config) validateDevice(w *deviceWire, idx int) (Device, error) {
 		return Device{}, fmt.Errorf("%s.id: %q does not match ^[a-z0-9][a-z0-9_-]{0,31}$", prefix, id)
 	}
 	prefix = fmt.Sprintf("devices[%d](%s)", idx, id)
+	mode := ModeLegacy
+	if w.Mode != nil {
+		mode = *w.Mode
+	}
+	if mode != ModeLegacy && mode != ModeDomain {
+		return Device{}, fmt.Errorf("%s.mode: must be legacy or domain", prefix)
+	}
+	domain := mode == ModeDomain
+	internalID := ""
+	if w.InternalID != nil {
+		internalID = *w.InternalID
+		if len(internalID) > 64 {
+			return Device{}, fmt.Errorf("%s.internalId: too long", prefix)
+		}
+	}
+	if internalID == "" {
+		// Inline configs have no policy store; keep a stable non-empty internal
+		// identity so domain binding and label ownership work in that mode too.
+		internalID = "inline_" + id
+	}
 	enabled, err := reqField(w.Enabled, prefix+".enabled")
 	if err != nil {
 		return Device{}, err
@@ -407,12 +510,15 @@ func (c *Config) validateDevice(w *deviceWire, idx int) (Device, error) {
 		}
 		seenHash[h] = struct{}{}
 	}
-	rawRanges, err := reqField(w.PortRanges, prefix+".portRanges")
-	if err != nil {
-		return Device{}, err
+	var rawRanges [][]int
+	if w.PortRanges != nil {
+		rawRanges = *w.PortRanges
 	}
-	if len(rawRanges) < 1 || len(rawRanges) > MaxPortRanges {
+	if len(rawRanges) > MaxPortRanges {
 		return Device{}, fmt.Errorf("%s.portRanges: need 1..%d ranges, got %d", prefix, MaxPortRanges, len(rawRanges))
+	}
+	if !domain && len(rawRanges) < 1 {
+		return Device{}, fmt.Errorf("%s.portRanges: legacy devices need 1..%d ranges", prefix, MaxPortRanges)
 	}
 	ranges := make([][2]int, 0, len(rawRanges))
 	for i, pair := range rawRanges {
@@ -421,26 +527,35 @@ func (c *Config) validateDevice(w *deviceWire, idx int) (Device, error) {
 		}
 		ranges = append(ranges, [2]int{pair[0], pair[1]})
 	}
-	if err := protocol.CheckPortRanges(ranges, MaxPortRanges); err != nil {
-		return Device{}, fmt.Errorf("%s.portRanges: %v", prefix, err)
-	}
-	for i, r := range ranges {
-		for p := range c.ReservedSet {
-			if p >= r[0] && p <= r[1] {
-				return Device{}, fmt.Errorf("%s.portRanges[%d]: [%d,%d] intersects reserved port %d", prefix, i, r[0], r[1], p)
+	if len(ranges) > 0 {
+		if err := protocol.CheckPortRanges(ranges, MaxPortRanges); err != nil {
+			return Device{}, fmt.Errorf("%s.portRanges: %v", prefix, err)
+		}
+		for i, r := range ranges {
+			for p := range c.ReservedSet {
+				if p >= r[0] && p <= r[1] {
+					return Device{}, fmt.Errorf("%s.portRanges[%d]: [%d,%d] intersects reserved port %d", prefix, i, r[0], r[1], p)
+				}
+			}
+			lp := int(c.ListenAddr.Port())
+			if lp >= r[0] && lp <= r[1] {
+				return Device{}, fmt.Errorf("%s.portRanges[%d]: [%d,%d] includes listen port %d", prefix, i, r[0], r[1], lp)
+			}
+			if bp := int(c.BusinessAddr.Port()); bp != 0 && bp >= r[0] && bp <= r[1] {
+				return Device{}, fmt.Errorf("%s.portRanges[%d]: [%d,%d] includes business listen port %d", prefix, i, r[0], r[1], bp)
 			}
 		}
-		lp := int(c.ListenAddr.Port())
-		if lp >= r[0] && lp <= r[1] {
-			return Device{}, fmt.Errorf("%s.portRanges[%d]: [%d,%d] includes listen port %d", prefix, i, r[0], r[1], lp)
+	}
+	var srcCidrs []string
+	if w.SourceCidrs != nil {
+		srcCidrs = *w.SourceCidrs
+	}
+	if len(srcCidrs) > 0 {
+		if err := protocol.CheckSourceCidrs(srcCidrs, MaxSourceCidrs); err != nil {
+			return Device{}, fmt.Errorf("%s.sourceCidrs: %v", prefix, err)
 		}
-	}
-	srcCidrs, err := reqField(w.SourceCidrs, prefix+".sourceCidrs")
-	if err != nil {
-		return Device{}, err
-	}
-	if err := protocol.CheckSourceCidrs(srcCidrs, MaxSourceCidrs); err != nil {
-		return Device{}, fmt.Errorf("%s.sourceCidrs: %v", prefix, err)
+	} else if !domain {
+		return Device{}, fmt.Errorf("%s.sourceCidrs: legacy devices need 1..%d entries", prefix, MaxSourceCidrs)
 	}
 	parsed := make([]netip.Prefix, 0, len(srcCidrs))
 	for _, s := range srcCidrs {
@@ -454,13 +569,15 @@ func (c *Config) validateDevice(w *deviceWire, idx int) (Device, error) {
 	if err != nil {
 		return Device{}, err
 	}
-	authPorts := 0
-	for _, r := range ranges {
-		authPorts += r[1] - r[0] + 1
-	}
 	limitRules := MaxDeviceRules
-	if authPorts < limitRules {
-		limitRules = authPorts
+	if !domain {
+		authPorts := 0
+		for _, r := range ranges {
+			authPorts += r[1] - r[0] + 1
+		}
+		if authPorts < limitRules {
+			limitRules = authPorts
+		}
 	}
 	if maxRules < 1 || maxRules > limitRules {
 		return Device{}, fmt.Errorf("%s.maxRules: %d must be 1..%d", prefix, maxRules, limitRules)
@@ -499,6 +616,8 @@ func (c *Config) validateDevice(w *deviceWire, idx int) (Device, error) {
 	}
 	return Device{
 		ID:             id,
+		InternalID:     internalID,
+		Mode:           mode,
 		Enabled:        enabled,
 		TokenHashes:    append([]string(nil), hashes...),
 		PortRanges:     ranges,

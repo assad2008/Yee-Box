@@ -43,7 +43,10 @@ func (s *Server) handleLimits(w http.ResponseWriter, r *http.Request) {
 			},
 			"selfReported": nil, "negotiated": nil,
 			"activeSessions": active, "queued": queued,
-			"controlState": controlStateOf(d, ctrl, now),
+			"controlState": func() string {
+				_, bound := s.deviceBinding(d)
+				return deviceControlState(d, ctrl, bound, now)
+			}(),
 			"note":         "",
 		}
 		if ctrl != nil {
@@ -62,7 +65,7 @@ func (s *Server) handleLimits(w http.ResponseWriter, r *http.Request) {
 		"validation": map[string]any{
 			"nodeMaxSessions": "1..1024", "nodeMaxPending": "1..maxSessions",
 			"nodeMaxQueued": "0..maxSessions", "queueTimeoutMs": "0..2000",
-			"deviceMaxRules": "1..min(16, 授权端口数)", "deviceMaxSessions": "1..min(4, 节点上限)",
+			"deviceMaxRules": "1..16（域名模式不受授权端口数限制，旧端口模式仍受端口数限制）", "deviceMaxSessions": "1..min(4, 节点上限)",
 			"deviceMaxPending": "1..设备 maxSessions", "deviceMaxQueued": "0..设备 maxSessions",
 			"ruleIdleTimeoutSec": "30..86400", "bandwidthKbps": "0 或 64..100000（0 表示该层不限）",
 		},

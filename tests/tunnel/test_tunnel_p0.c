@@ -91,6 +91,36 @@ static void check_rule_results(void)
     assert(rule_ack_classify(&last, 3, &first, 0, 0, ids, gens, 0) == RULE_ACK_INVALID);
     reply.count = 0;
     assert(rule_ack_classify(&last, 4, &reply, 4, 2, ids, gens, 0) == RULE_ACK_APPLY);
+
+    /* Domain result duplicate / RULE_DOWN handling */
+    const char dbody[] = "{\"rev\":7,\"results\":[{\"id\":\"r7k2pm\",\"gen\":7,"
+                         "\"code\":\"OK\",\"publicHost\":\"office-web.link.pubapp.dev\"}]}";
+    const char dids[][33] = {"r7k2pm", "other"};
+    const uint32_t dgens[] = {7, 8};
+    rule_ack_t dlast = {0};
+    yb_rule_result_t dfirst, dreply;
+    assert(yb_parse_rule_result(dbody, strlen(dbody), &dfirst));
+    assert(dfirst.results[0].domain && dfirst.results[0].has_public_host);
+    assert(rule_ack_classify(&dlast, 9, &dfirst, 9, 7, dids, dgens, 1) == RULE_ACK_APPLY);
+    dlast = (rule_ack_t){.request_id = 9, .result = &dfirst};
+    assert(yb_parse_rule_result(dbody, strlen(dbody), &dreply));
+    assert(rule_ack_classify(&dlast, 9, &dreply, 0, 0, dids, dgens, 0) == RULE_ACK_DUPLICATE);
+    dreply.results[0].has_public_host = false;
+    strcpy(dreply.results[0].code, YB_CODE_LISTENER_FAILED);
+    assert(rule_ack_classify(&dlast, 9, &dreply, 0, 0, dids, dgens, 0) == RULE_ACK_INVALID);
+    yb_rule_down_t ddown = {.rule_id = "r7k2pm", .gen = 7, .code = YB_CODE_LISTENER_FAILED};
+    rule_ack_note_down(&dlast, &ddown);
+    assert(rule_ack_classify(&dlast, 9, &dreply, 0, 0, dids, dgens, 0) == RULE_ACK_DUPLICATE);
+
+    /* Domain policy revocation may use a domain failure code; it must also
+     * prevent a stale OK result from reviving the route. */
+    rule_ack_t dlast2 = {.request_id = 9, .result = &dfirst};
+    yb_rule_result_t dfail = dfirst;
+    dfail.results[0].has_public_host = false;
+    strcpy(dfail.results[0].code, YB_CODE_DOMAIN_ALLOC_FAILED);
+    yb_rule_down_t ddown2 = {.rule_id = "r7k2pm", .gen = 7, .code = YB_CODE_DOMAIN_ALLOC_FAILED};
+    rule_ack_note_down(&dlast2, &ddown2);
+    assert(rule_ack_classify(&dlast2, 9, &dfail, 0, 0, dids, dgens, 0) == RULE_ACK_DUPLICATE);
 }
 
 int main(void)

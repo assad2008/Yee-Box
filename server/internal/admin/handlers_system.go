@@ -70,7 +70,8 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		scopedDevices = append(scopedDevices, *d)
 		scopedDeviceIDs[d.ID] = true
 		devTotal++
-		switch controlStateOf(d, controls[d.ID], now) {
+		_, bound := s.deviceBinding(d)
+		switch deviceControlState(d, controls[d.ID], bound, now) {
 		case "online":
 			devOnline++
 		case "heartbeat_paused":
@@ -79,6 +80,9 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			pausedDevices = append(pausedDevices, map[string]any{"id": d.ID, "displayName": d.DisplayName, "firmware": deviceFirmware(controls[d.ID]), "lastHeartbeat": fmtTime(controls[d.ID].LastPing)})
 		case "disabled", "expired":
 			devDisabled++
+		case "pending_binding":
+			// Unbound enabled domain devices have never connected yet; do not
+			// count them as offline alerts.
 		default:
 			devOffline++
 			if d.Enabled && authStatusOf(d, now) != "expired" {
@@ -329,8 +333,14 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		if !inGroupScope(ac.Account, d.GroupID) {
 			continue
 		}
-		if strings.Contains(strings.ToLower(d.ID+" "+d.DisplayName+" "+d.Owner+" "+strings.Join(d.Tags, " ")), q) {
-			add("device", d.ID, d.DisplayName, d.ID, "/devices/"+d.ID)
+		b, _ := s.deviceBinding(d)
+		hay := strings.ToLower(d.ID + " " + d.DisplayName + " " + b.DeviceID + " " + d.Mode + " " + strings.Join(d.Tags, " "))
+		if strings.Contains(hay, q) {
+			sub := d.ID
+			if b.DeviceID != "" {
+				sub = b.DeviceID
+			}
+			add("device", d.ID, d.DisplayName, sub, "/devices/"+d.ID)
 		}
 	}
 	for i := range p.Entries {
@@ -347,6 +357,16 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		for _, rs := range s.app.RulesSnapshot() {
 			d := p.DeviceByID(rs.DeviceID)
 			if d == nil || !inGroupScope(ac.Account, d.GroupID) {
+				continue
+			}
+			if rs.Domain {
+				host := rs.Subdomain
+				if rs.PublicHost != nil && *rs.PublicHost != "" {
+					host = *rs.PublicHost
+				}
+				if strings.Contains(strings.ToLower(rs.RuleID+" "+rs.ServiceType+" "+rs.Subdomain+" "+host), q) {
+					add("rule", rs.DeviceID+"/"+rs.RuleID, rs.RuleID, rs.DeviceID+" "+host, "/rules?deviceId="+rs.DeviceID)
+				}
 				continue
 			}
 			if strings.Contains(strings.ToLower(rs.RuleID+" "+strconvItoa(rs.RemotePort)), q) {

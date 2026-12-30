@@ -2,7 +2,7 @@
 
 本文对应设计文档 7.2 / 7.3 节，面向 Debian 系、systemd 的 Linux VPS。假设已有域名 A 记录指向 VPS，并准备好公信 CA 签发的完整证书链（`fullchain.pem` / `privkey.pem`）。
 
-> **当前版本变更**：Web 管理端仅使用**用户名 + 密码**登录，已取消客户端证书绑定；`admin.json` 不再包含 `clientCAFile`，`admin init` 无需 `-client-cert`/`-cert-fingerprint`。面向 Debian 12 + `link.pubapp.dev` 的默认部署（托管模式、Nginx 分发 Web 管理入口 `https://link.pubapp.dev/boss`、Cloudflare DNS-01 自动签发/续期证书）请直接按 [LINK-PUBAPP.md](./LINK-PUBAPP.md) 执行；本文第 8 节中涉及客户端 CA/证书绑定的旧步骤已不再适用，不使用 Web 管理端的内联模式见该文档末尾及本文其余章节。
+> **当前版本变更**：Web 管理端仅使用**用户名 + 密码**登录，已取消客户端证书绑定；`admin.json` 不再包含 `clientCAFile`，`admin init` 无需 `-client-cert`/`-cert-fingerprint`。域名模式统一使用 `link.pubapp.dev:7443` 设备接入、`https://<前缀>.link.pubapp.dev`（443）业务入口（Nginx → Go `127.0.0.1:9080`）与按设备规则自动分配/指定的子域名，不再逐规则登记端口或开放业务防火墙端口。面向 Debian 12 + `link.pubapp.dev` 的默认部署（托管模式、Nginx 分发管理入口 `https://link.pubapp.dev/boss`、泛域名业务入口、Cloudflare DNS-01 自动签发/续期证书）请直接按 [LINK-PUBAPP.md](./LINK-PUBAPP.md) 执行；本文其余旧内联/客户端证书步骤仅作兼容参考。
 
 启用 Web 管理端的全新部署请完成第 1 节构建，按第 2 节创建服务用户、安装二进制和证书，然后直接使用第 8 节的托管配置与初始化步骤。不要先启动内嵌设备配置示例。
 
@@ -53,25 +53,19 @@ sudo ss -lntp
 
 ## 3. 防火墙与上线检查（7.2 / 7.3）
 
-1. 云安全组和主机防火墙都保留现有运维入口。仅开放设备可达的接入 TCP 7443，以及需要对外提供的业务端口（例如 18080、18081）给真实授权来源。**不要**按 `portRanges` 整段开放防火墙。
-2. 设备上线前应只有接入端口 `7443`。设备通过 AUTH + RULE_SYNC 后，节点才会创建业务监听；在 `journalctl -u yeebox` 中检索 `event=rule_bind`、`event=rule_sync`、`event=control_auth_ok`。
-3. 设备配置启用规则后，确认 `ss -lntp` 出现对应业务端口；再从授权来源访问自有测试服务，受限来源应被拒绝。若防火墙先拦截，则在隔离环境验证应用层 ACL（日志 `event=rule_acl_deny`）。
-4. 日志按 `event,deviceId,ruleId,sessionId,code,durationMs,bytesUp,bytesDown` 检索。只有 7443 时检查 `auth/rule_bind`；已监听但访问失败依次排查防火墙、来源 ACL、配额、目标及配对阶段。日志不会记录令牌、票据或业务正文。
+1. 云安全组和主机防火墙只保留运维入口、设备接入 `7443/tcp` 与 Nginx 业务/管理入口 `443/tcp`（可选 `80/tcp` 跳转）。**不再为每条映射规则开放任何公网业务端口**；`9443` 与业务监听 `127.0.0.1:9080` 仅监听回环，禁止从公网放行，并在 `reservedPorts` 中保留 9080。
+2. 设备上线前 `ss -lntp` 只应看到 `443`（Nginx）、`7443`（Go 设备接入）、`127.0.0.1:9080`（Go 业务入口）和 `127.0.0.1:9443`（Go 管理端）。设备认证后可在 `journalctl -u yeebox` 中检索 `event=control_auth_ok`、`event=rule_sync`、`event=rule_bind`。
+3. 在 ESP32 上配置规则（HTTP/HTTPS/TCP 内网目标与可选子域名前缀）并启用；同步成功后复制 `https://<前缀>.link.pubapp.dev` 访问。域名规则不再使用来源 CIDR 限制，请确认内网目标自身鉴权；未知域名返回 404，设备离线/暂停返回 503，目标或证书失败返回 502，配对超时返回 504。
+4. 日志按 `event,deviceId,ruleId,sessionId,code,durationMs,bytesUp,bytesDown` 检索；日志不会记录令牌、票据或业务正文。
 
-网站上线检查（示例使用保留域名和文档地址，测试机需位于授权来源内）：
-
-```bash
-curl -4 --connect-timeout 5 --max-time 25 -i http://web.example.com:18080/health
-curl -4 --connect-timeout 20 --max-time 30 -i https://app.example.com:18081/health
-```
-
-HTTPS 失败时，先从有权访问内网服务的局域网测试机直连目标（保留外部域名与 SNI，仅替换实际连接终点），确认目标自身证书和 Host 配置：
+业务上线检查（示例使用保留域名）：
 
 ```bash
-curl --noproxy '*' --connect-to app.example.com:18081:192.168.10.58:8443 -i https://app.example.com:18081/health
+curl -4 --connect-timeout 5 --max-time 25 -i https://office-web.link.pubapp.dev/health
+curl -4 --connect-timeout 20 --max-time 30 -i https://nas.link.pubapp.dev/health
 ```
 
-内部 CA 用 `--cacert` 指定可信根，不要跳过证书验证。节点只透传 TCP 字节流，不终止网站 TLS，也不解析/改写 HTTP。
+HTTPS 回源失败时，检查内网目标证书链/SAN 与规则的 HTTPS 证书校验名（默认取目标主机，可在 ESP32 高级选项指定）；私有 CA 可在节点主机配置 `upstreamCaFile` 信任，Go 不会静默跳过证书校验或降级为明文。TCP 规则使用配套连接工具 `yeebox-connect https://<前缀>.link.pubapp.dev 127.0.0.1:2222` 在本机转接。
 
 常见现象定位：
 

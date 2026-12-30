@@ -40,6 +40,7 @@ PACKAGE_TEXT_FILES = (
     ("yeebox-inline.service", "deploy/yeebox-inline.service", 0o644),
     ("nginx-link.pubapp.dev.conf", "deploy/nginx-link.pubapp.dev.conf", 0o644),
     ("scripts/yeebox-cert-deploy.sh", "deploy/yeebox-cert-deploy.sh", 0o755),
+    ("yeebox-connect", "tools/yeebox-connect.py", 0o755),
     ("DEPLOY.md", "deploy/LINK-PUBAPP.md", 0o644),
 )
 

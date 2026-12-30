@@ -15,13 +15,22 @@ typedef enum { RULE_ACK_INVALID, RULE_ACK_DUPLICATE, RULE_ACK_APPLY } rule_ack_a
 
 /* The Go node updates its cached result after a listener fails. Remember
  * the corresponding RULE_DOWN without ever reapplying an old OK result. */
+static inline bool rule_ack_down_code(const char *code)
+{
+    return code && (strcmp(code, YB_CODE_LISTENER_FAILED) == 0 ||
+                    strcmp(code, YB_CODE_DOMAIN_INVALID) == 0 ||
+                    strcmp(code, YB_CODE_DOMAIN_IN_USE) == 0 ||
+                    strcmp(code, YB_CODE_DOMAIN_ALLOC_FAILED) == 0);
+}
+
 static inline void rule_ack_note_down(rule_ack_t *last, const yb_rule_down_t *down)
 {
     _Static_assert(YB_DEVICE_RULES_MAX <= 32, "listener bitmap too small");
-    if (!last->result || strcmp(down->code, YB_CODE_LISTENER_FAILED) != 0) return;
+    if (!last->result || !rule_ack_down_code(down->code)) return;
     for (int i = 0; i < last->result->count; ++i) {
         const yb_rule_result_item_t *it = &last->result->results[i];
-        if (it->gen == down->gen && strcmp(it->id, down->rule_id) == 0 && it->has_bound_port)
+        if (it->gen == down->gen && strcmp(it->id, down->rule_id) == 0 &&
+            (it->has_bound_port || it->has_public_host))
             last->listeners_down |= UINT32_C(1) << i;
     }
 }
@@ -42,10 +51,13 @@ static inline rule_ack_action_t rule_ack_classify(
             if (old->gen != it->gen || strcmp(old->id, it->id) != 0)
                 return RULE_ACK_INVALID;
             if ((last->listeners_down & (UINT32_C(1) << i)) &&
-                strcmp(it->code, YB_CODE_LISTENER_FAILED) == 0 && !it->has_bound_port)
+                old->domain == it->domain && rule_ack_down_code(it->code) &&
+                !it->has_bound_port && !it->has_public_host)
                 continue;
-            if (strcmp(old->code, it->code) != 0 || old->has_bound_port != it->has_bound_port ||
-                old->bound_port != it->bound_port)
+            if (strcmp(old->code, it->code) != 0 || old->domain != it->domain ||
+                old->has_bound_port != it->has_bound_port || old->bound_port != it->bound_port ||
+                old->has_public_host != it->has_public_host ||
+                (old->has_public_host && strcmp(old->public_host, it->public_host) != 0))
                 return RULE_ACK_INVALID;
         }
         return RULE_ACK_DUPLICATE;

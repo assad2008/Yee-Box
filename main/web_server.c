@@ -54,6 +54,7 @@ extern const uint8_t views_js_start[] asm("_binary_views_js_start");
 extern const uint8_t views_js_end[] asm("_binary_views_js_end");
 
 static httpd_handle_t s_server;
+static httpd_handle_t s_local_server;
 static volatile uint32_t s_req_seq;
 
 /* main.c hooks */
@@ -348,6 +349,13 @@ static bool host_header_valid(req_ctx_t *ctx)
     for (size_t i = 0; i < sizeof(ap_ips) / sizeof(ap_ips[0]); i++) {
         if (authority_eq(host, ap_ips[i])) return true;
     }
+    /* Allow hosts that this device itself has published through the tunnel,
+     * so the management UI can be reached via its public HTTPS rule. */
+    char bare[160];
+    strlcpy(bare, host, sizeof(bare));
+    size_t blen = strlen(bare);
+    if (blen > 4 && strcmp(bare + blen - 4, ":443") == 0) bare[blen - 4] = '\0';
+    if (tunnel_client_is_published_host(bare)) return true;
     return false;
 }
 
@@ -1429,45 +1437,72 @@ static esp_err_t wifi_scan_get(req_ctx_t *ctx)
 /* Tunnel API                                                                */
 /* ------------------------------------------------------------------------- */
 
+static bool json_set_item(cJSON *obj, const char *key, cJSON *item)
+{
+    if (!obj || !key || !item) {
+        if (item) cJSON_Delete(item);
+        return false;
+    }
+    if (cJSON_GetObjectItemCaseSensitive(obj, key)) {
+        if (cJSON_ReplaceItemInObjectCaseSensitive(obj, key, item)) return true;
+        cJSON_Delete(item);
+        return false;
+    }
+    if (cJSON_AddItemToObject(obj, key, item)) return true;
+    cJSON_Delete(item);
+    return false;
+}
+
 static cJSON *build_server_view(void)
 {
     cJSON *snap = config_store_get_snapshot();
-    if (!snap) return NULL;
-    const cJSON *tun = cJSON_GetObjectItemCaseSensitive(snap, "tunnel");
     cJSON *out = cJSON_CreateObject();
-    if (!out) { cJSON_Delete(snap); return NULL; }
-    static const char *const fields[] = { "enabled", "host", "port", "tlsServerName", "deviceId",
-                                          "maxSessions", "extraTargetCidrs" };
-    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
-        const cJSON *v = tun ? cJSON_GetObjectItemCaseSensitive(tun, fields[i]) : NULL;
-        if (v) cJSON_AddItemToObject(out, fields[i], cJSON_Duplicate(v, true));
+    if (!out) { if (snap) cJSON_Delete(snap); return NULL; }
+    if (!snap) return out;
+    const cJSON *tun = cJSON_GetObjectItemCaseSensitive(snap, "tunnel");
+    cJSON_AddStringToObject(out, "host", YB_TUNNEL_SERVER_HOST);
+    cJSON_AddNumberToObject(out, "port", YB_TUNNEL_SERVER_PORT);
+    cJSON_AddStringToObject(out, "tlsServerName", YB_TUNNEL_SERVER_TLS_NAME);
+    char tunnel_id[17] = {0};
+    if (device_identity_tunnel_id(tunnel_id) == ESP_OK) {
+        cJSON_AddStringToObject(out, "deviceId", tunnel_id);
+    } else {
+        cJSON_AddNullToObject(out, "deviceId");
     }
+    const cJSON *en = tun ? cJSON_GetObjectItemCaseSensitive(tun, "enabled") : NULL;
+    cJSON_AddBoolToObject(out, "enabled", cJSON_IsTrue(en));
+    const cJSON *ms = tun ? cJSON_GetObjectItemCaseSensitive(tun, "maxSessions") : NULL;
+    cJSON_AddNumberToObject(out, "maxSessions",
+                            (ms && cJSON_IsNumber(ms)) ? ms->valueint : YB_BOARD_MAX_SESSIONS);
+    cJSON_AddNumberToObject(out, "boardMaxSessions", YB_BOARD_MAX_SESSIONS);
+    const cJSON *extra = tun ? cJSON_GetObjectItemCaseSensitive(tun, "extraTargetCidrs") : NULL;
+    cJSON_AddItemToObject(out, "extraTargetCidrs",
+                          extra ? cJSON_Duplicate(extra, true) : cJSON_CreateArray());
     cJSON_AddBoolToObject(out, "tokenSet", config_store_get_tunnel_token(NULL));
+    cJSON_AddStringToObject(out, "accessPrefix", "https://");
+    cJSON_AddStringToObject(out, "accessSuffix", "." YB_TUNNEL_PUBLIC_SUFFIX);
     cJSON_Delete(snap);
     return out;
 }
 
-static void normalize_host_string(char *s)
-{
-    if (!s) return;
-    while (*s == ' ') s++;
-    size_t n = strlen(s);
-    while (n > 0 && s[n - 1] == ' ') s[--n] = '\0';
-    if (n > 0 && s[n - 1] == '.') s[--n] = '\0';
-    for (size_t i = 0; i < n; i++) s[i] = (char)tolower((unsigned char)s[i]);
-}
-
-/* Builds candidate tunnel config from request body. Returns false after sending
- * error. token_action: 0 reuse, 1 set new, 2 clear. */
+/* Builds candidate tunnel config from request body. Only token, enable state,
+ * maxSessions and extraTargetCidrs are writable; host/port/tls/deviceId are
+ * fixed and rejected if supplied. token_action: 0 reuse, 1 set new, 2 clear. */
 static bool build_tunnel_candidate(req_ctx_t *ctx, cJSON *body, bool require_enabled,
                                    cJSON **out_tunnel, char token_out[44], int *token_action,
                                    bool *identity_changed)
 {
-    static const char *const fields[] = { "enabled", "host", "port", "tlsServerName", "deviceId",
-                                          "deviceToken", "maxSessions", "extraTargetCidrs" };
+    static const char *const fields[] = { "enabled", "deviceToken", "maxSessions", "extraTargetCidrs" };
     char bad[32] = {0};
-    if (!json_only_fields(body, fields, 8, bad, sizeof(bad))) {
-        send_error(ctx, 422, "UNKNOWN_FIELD", bad, "包含未知字段", false, 0);
+    if (!json_only_fields(body, fields, 4, bad, sizeof(bad))) {
+        if (bad[0]) {
+            bool read_only = strcmp(bad, "host") == 0 || strcmp(bad, "port") == 0 ||
+                             strcmp(bad, "tlsServerName") == 0 || strcmp(bad, "deviceId") == 0;
+            send_error(ctx, 422, read_only ? "READ_ONLY_FIELD" : "UNKNOWN_FIELD",
+                       bad, read_only ? "接入地址与设备 ID 固定，不允许通过接口覆盖" : "包含未知字段", false, 0);
+        } else {
+            send_error(ctx, 422, "UNKNOWN_FIELD", "body", "包含未知字段", false, 0);
+        }
         return false;
     }
     cJSON *snap = config_store_get_snapshot();
@@ -1477,120 +1512,21 @@ static bool build_tunnel_candidate(req_ctx_t *ctx, cJSON *body, bool require_ena
     }
     const cJSON *old_tun = cJSON_GetObjectItemCaseSensitive(snap, "tunnel");
     cJSON *tun = cJSON_CreateObject();
-    cJSON *en_j = cJSON_GetObjectItemCaseSensitive(body, "enabled");
-    bool enabled = en_j ? cJSON_IsTrue(en_j) : (require_enabled ? true : cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(old_tun, "enabled")));
-    cJSON_AddBoolToObject(tun, "enabled", enabled);
-    const cJSON *v;
-    v = cJSON_GetObjectItemCaseSensitive(body, "host");
-    if (v) {
-        if (!cJSON_IsString(v)) {
-            cJSON_Delete(tun); cJSON_Delete(snap);
-            send_error(ctx, 422, "VALIDATION_FAILED", "host", "host 必须为字符串", false, 0);
-            return false;
-        }
-        char h[254];
-        strlcpy(h, v->valuestring, sizeof(h));
-        normalize_host_string(h);
-        cJSON_AddStringToObject(tun, "host", h);
-    } else cJSON_AddStringToObject(tun, "host", "");
-    v = cJSON_GetObjectItemCaseSensitive(body, "port");
-    if (v) {
-        if (!cJSON_IsNumber(v)) {
-            cJSON_Delete(tun); cJSON_Delete(snap);
-            send_error(ctx, 422, "VALIDATION_FAILED", "port", "port 必须为整数", false, 0);
-            return false;
-        }
-        cJSON_AddNumberToObject(tun, "port", v->valueint);
-    } else cJSON_AddNumberToObject(tun, "port", 7443);
-    v = cJSON_GetObjectItemCaseSensitive(body, "tlsServerName");
-    if (v) {
-        if (!cJSON_IsString(v)) {
-            cJSON_Delete(tun); cJSON_Delete(snap);
-            send_error(ctx, 422, "VALIDATION_FAILED", "tlsServerName", "tlsServerName 必须为字符串", false, 0);
-            return false;
-        }
-        char h[254];
-        strlcpy(h, v->valuestring, sizeof(h));
-        normalize_host_string(h);
-        cJSON_AddStringToObject(tun, "tlsServerName", h);
-    } else cJSON_AddStringToObject(tun, "tlsServerName", "");
-    v = cJSON_GetObjectItemCaseSensitive(body, "deviceId");
-    if (v) {
-        if (!cJSON_IsString(v)) {
-            cJSON_Delete(tun); cJSON_Delete(snap);
-            send_error(ctx, 422, "VALIDATION_FAILED", "deviceId", "deviceId 必须为字符串", false, 0);
-            return false;
-        }
-        cJSON_AddStringToObject(tun, "deviceId", v->valuestring);
-    } else cJSON_AddStringToObject(tun, "deviceId", "");
-    v = cJSON_GetObjectItemCaseSensitive(body, "maxSessions");
-    if (v) {
-        if (!cJSON_IsNumber(v)) {
-            cJSON_Delete(tun); cJSON_Delete(snap);
-            send_error(ctx, 422, "VALIDATION_FAILED", "maxSessions", "maxSessions 必须为整数", false, 0);
-            return false;
-        }
-        cJSON_AddNumberToObject(tun, "maxSessions", v->valueint);
-    } else cJSON_AddNumberToObject(tun, "maxSessions", YB_BOARD_MAX_SESSIONS);
-    v = cJSON_GetObjectItemCaseSensitive(body, "extraTargetCidrs");
-    if (v) {
-        cJSON_AddItemToObject(tun, "extraTargetCidrs", cJSON_Duplicate(v, true));
-    } else {
-        cJSON_AddItemToObject(tun, "extraTargetCidrs", cJSON_CreateArray());
-    }
-    /* preserve current binding */
-    const cJSON *bp = old_tun ? cJSON_GetObjectItemCaseSensitive(old_tun, "boundProfileId") : NULL;
-    const cJSON *bpre = old_tun ? cJSON_GetObjectItemCaseSensitive(old_tun, "boundPrefix") : NULL;
-    const cJSON *br = old_tun ? cJSON_GetObjectItemCaseSensitive(old_tun, "bindReviewRequired") : NULL;
-    cJSON_AddStringToObject(tun, "boundProfileId", (bp && cJSON_IsString(bp)) ? bp->valuestring : "");
-    cJSON_AddStringToObject(tun, "boundPrefix", (bpre && cJSON_IsString(bpre)) ? bpre->valuestring : "");
-    cJSON_AddBoolToObject(tun, "bindReviewRequired", cJSON_IsTrue(br));
-    config_normalize_tunnel(tun);
-
-    /* validate candidate (enable validation if require_enabled) */
-    char ec[40] = {0}, ef[40] = {0}, em[120] = {0};
-    if (require_enabled || enabled) {
-        cJSON_ReplaceItemInObjectCaseSensitive(tun, "enabled", cJSON_CreateBool(true));
-    }
-    if (!config_validate_tunnel_server(tun, ec, sizeof(ec), ef, sizeof(ef), em, sizeof(em))) {
-        cJSON_Delete(tun);
-        cJSON_Delete(snap);
-        send_error(ctx, 422, ec[0] ? ec : "VALIDATION_FAILED", ef, em, false, 0);
+    if (!tun) { cJSON_Delete(snap); send_error(ctx, 500, "INTERNAL_ERROR", NULL, "内存不足", true, 0); return false; }
+    const cJSON *en_j = cJSON_GetObjectItemCaseSensitive(body, "enabled");
+    if (en_j && !cJSON_IsBool(en_j)) {
+        cJSON_Delete(tun); cJSON_Delete(snap);
+        send_error(ctx, 422, "VALIDATION_FAILED", "enabled", "enabled 必须为布尔值", false, 0);
         return false;
-    }
-    enum { ACT_REUSE = 0, ACT_SET = 1, ACT_CLEAR = 2 };
-    static const char *const tident[] = { "host", "port", "tlsServerName", "deviceId" };
-    bool same_ident = true;
-    for (size_t i = 0; i < 4; i++) {
-        const cJSON *a = cJSON_GetObjectItemCaseSensitive(tun, tident[i]);
-        const cJSON *b = old_tun ? cJSON_GetObjectItemCaseSensitive(old_tun, tident[i]) : NULL;
-        if (!a || !b) { same_ident = false; break; }
-        if (i == 0 || i == 2) {
-            char na[254], nb[254];
-            strlcpy(na, cJSON_IsString(a) ? a->valuestring : "", sizeof(na));
-            strlcpy(nb, cJSON_IsString(b) ? b->valuestring : "", sizeof(nb));
-            normalize_host_string(na);
-            normalize_host_string(nb);
-            if (strcasecmp(na, nb) != 0) same_ident = false;
-        } else if (i == 1) {
-            if (a->valuedouble != b->valuedouble) same_ident = false;
-        } else {
-            if (strcmp(cJSON_IsString(a) ? a->valuestring : "",
-                       cJSON_IsString(b) ? b->valuestring : "") != 0) same_ident = false;
-        }
     }
     const cJSON *jt = cJSON_GetObjectItemCaseSensitive(body, "deviceToken");
     char saved_token[44] = {0};
     bool has_saved_token = config_store_get_tunnel_token(saved_token);
+    enum { ACT_REUSE = 0, ACT_SET = 1, ACT_CLEAR = 2 };
     int action = ACT_REUSE;
     char new_token[44] = {0};
     if (jt) {
         if (cJSON_IsNull(jt)) {
-            if (enabled) {
-                cJSON_Delete(tun); cJSON_Delete(snap);
-                send_error(ctx, 422, "VALIDATION_FAILED", "deviceToken", "启用时不能清空令牌", false, 0);
-                return false;
-            }
             action = ACT_CLEAR;
         } else if (cJSON_IsString(jt)) {
             if (!yb_valid_token(jt->valuestring)) {
@@ -1605,33 +1541,81 @@ static bool build_tunnel_candidate(req_ctx_t *ctx, cJSON *body, bool require_ena
             send_error(ctx, 422, "VALIDATION_FAILED", "deviceToken", "deviceToken 无效", false, 0);
             return false;
         }
-    } else {
-        if (enabled && !has_saved_token) {
+    }
+    bool old_enabled = cJSON_IsTrue(old_tun ? cJSON_GetObjectItemCaseSensitive(old_tun, "enabled") : NULL);
+    bool enabled;
+    if (en_j) enabled = cJSON_IsTrue(en_j);
+    else if (require_enabled) enabled = true;
+    else if (action == ACT_SET) enabled = true; /* first save+connect only needs token */
+    else if (action == ACT_CLEAR) enabled = false;
+    else enabled = old_enabled;
+    if (require_enabled) enabled = true;
+    if (enabled && action == ACT_CLEAR) {
+        cJSON_Delete(tun); cJSON_Delete(snap);
+        send_error(ctx, 422, "VALIDATION_FAILED", "deviceToken", "启用时不能清空令牌", false, 0);
+        return false;
+    }
+    if (enabled && action == ACT_REUSE && !has_saved_token) {
+        cJSON_Delete(tun); cJSON_Delete(snap);
+        send_error(ctx, 422, "VALIDATION_FAILED", "deviceToken", "启用前请填写设备令牌", false, 0);
+        return false;
+    }
+    cJSON_AddBoolToObject(tun, "enabled", enabled);
+    cJSON_AddStringToObject(tun, "host", YB_TUNNEL_SERVER_HOST);
+    cJSON_AddNumberToObject(tun, "port", YB_TUNNEL_SERVER_PORT);
+    cJSON_AddStringToObject(tun, "tlsServerName", YB_TUNNEL_SERVER_TLS_NAME);
+    cJSON_AddStringToObject(tun, "deviceId", "");
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(body, "maxSessions");
+    if (v) {
+        if (!cJSON_IsNumber(v)) {
             cJSON_Delete(tun); cJSON_Delete(snap);
-            send_error(ctx, 422, "VALIDATION_FAILED", "deviceToken", "启用前请填写设备令牌", false, 0);
+            send_error(ctx, 422, "VALIDATION_FAILED", "maxSessions", "maxSessions 必须为整数", false, 0);
             return false;
         }
-        if (!same_ident && has_saved_token) {
-            cJSON_Delete(tun); cJSON_Delete(snap);
-            send_error(ctx, 422, "VALIDATION_FAILED", "deviceToken", "更换节点或设备身份后必须重新填写令牌", false, 0);
-            return false;
+        cJSON_AddNumberToObject(tun, "maxSessions", v->valueint);
+    } else {
+        const cJSON *old_ms = old_tun ? cJSON_GetObjectItemCaseSensitive(old_tun, "maxSessions") : NULL;
+        cJSON_AddNumberToObject(tun, "maxSessions",
+                                (old_ms && cJSON_IsNumber(old_ms)) ? old_ms->valueint : YB_BOARD_MAX_SESSIONS);
+    }
+    v = cJSON_GetObjectItemCaseSensitive(body, "extraTargetCidrs");
+    if (v) {
+        cJSON_AddItemToObject(tun, "extraTargetCidrs", cJSON_Duplicate(v, true));
+    } else {
+        const cJSON *old_extra = old_tun ? cJSON_GetObjectItemCaseSensitive(old_tun, "extraTargetCidrs") : NULL;
+        cJSON_AddItemToObject(tun, "extraTargetCidrs",
+                              old_extra ? cJSON_Duplicate(old_extra, true) : cJSON_CreateArray());
+    }
+    const cJSON *bp = old_tun ? cJSON_GetObjectItemCaseSensitive(old_tun, "boundProfileId") : NULL;
+    const cJSON *bpre = old_tun ? cJSON_GetObjectItemCaseSensitive(old_tun, "boundPrefix") : NULL;
+    const cJSON *br = old_tun ? cJSON_GetObjectItemCaseSensitive(old_tun, "bindReviewRequired") : NULL;
+    char bound_pid[33] = {0}, bound_pref[20] = {0};
+    if (bp && cJSON_IsString(bp)) strlcpy(bound_pid, bp->valuestring, sizeof(bound_pid));
+    if (bpre && cJSON_IsString(bpre)) strlcpy(bound_pref, bpre->valuestring, sizeof(bound_pref));
+    if (enabled && !require_enabled && bound_pid[0] == '\0' && bound_pref[0] == '\0') {
+        char wid[33] = {0}, pref[20] = {0}, ip[16] = {0};
+        if (wifi_mgr_get_wifi_info(wid, sizeof(wid), pref, sizeof(pref), ip, sizeof(ip)) &&
+            wid[0] && pref[0]) {
+            strlcpy(bound_pid, wid, sizeof(bound_pid));
+            strlcpy(bound_pref, pref, sizeof(bound_pref));
         }
     }
-    bool extra_changed = false;
-    const cJSON *new_extra = cJSON_GetObjectItemCaseSensitive(tun, "extraTargetCidrs");
-    const cJSON *old_extra = old_tun ? cJSON_GetObjectItemCaseSensitive(old_tun, "extraTargetCidrs") : NULL;
-    char *a = new_extra ? cJSON_PrintUnformatted(new_extra) : NULL;
-    char *b = old_extra ? cJSON_PrintUnformatted(old_extra) : NULL;
-    if (!a || !b || strcmp(a, b) != 0) extra_changed = true;
-    if (a) cJSON_free(a);
-    if (b) cJSON_free(b);
-    bool token_changed = false;
-    if (action == ACT_SET) token_changed = (!has_saved_token || strcmp(saved_token, new_token) != 0);
-    else if (action == ACT_CLEAR) token_changed = has_saved_token;
-    bool id_changed = !same_ident || token_changed || extra_changed;
-    if (identity_changed) *identity_changed = id_changed;
+    cJSON_AddStringToObject(tun, "boundProfileId", bound_pid);
+    cJSON_AddStringToObject(tun, "boundPrefix", bound_pref);
+    cJSON_AddBoolToObject(tun, "bindReviewRequired", cJSON_IsTrue(br));
+    config_normalize_tunnel(tun);
+    char ec[40] = {0}, ef[40] = {0}, em[120] = {0};
+    if (!config_validate_tunnel_server(tun, ec, sizeof(ec), ef, sizeof(ef), em, sizeof(em))) {
+        cJSON_Delete(tun); cJSON_Delete(snap);
+        send_error(ctx, 422, ec[0] ? ec : "VALIDATION_FAILED", ef, em, false, 0);
+        return false;
+    }
+    bool token_changed = action == ACT_SET ? (!has_saved_token || strcmp(saved_token, new_token) != 0)
+                                           : (action == ACT_CLEAR && has_saved_token);
+    if (identity_changed) *identity_changed = token_changed || (enabled != old_enabled);
     if (token_action) *token_action = action;
     if (token_out) strlcpy(token_out, new_token, 44);
+    memset(saved_token, 0, sizeof(saved_token));
     cJSON_Delete(snap);
     *out_tunnel = tun;
     return true;
@@ -1654,38 +1638,34 @@ static esp_err_t tunnel_server_put(req_ctx_t *ctx)
     cJSON *tun = NULL;
     char token[44] = {0};
     int token_action = 0;
-    bool identity_changed = false;
-    if (!build_tunnel_candidate(ctx, body, false, &tun, token, &token_action, &identity_changed)) {
+    if (!build_tunnel_candidate(ctx, body, false, &tun, token, &token_action, NULL)) {
         cJSON_Delete(body);
         return ESP_OK;
     }
     cJSON_Delete(body);
-    if (identity_changed) {
-        if (!require_confirm(ctx, "tunnel_identity", expected)) {
-            cJSON_Delete(tun);
-            return ESP_OK;
-        }
-    }
     cJSON *snap = config_store_get_snapshot();
     if (!snap) {
         cJSON_Delete(tun);
+        memset(token, 0, sizeof(token));
         return send_error(ctx, 500, "INTERNAL_ERROR", NULL, "读取配置失败", true, 0);
     }
-    cJSON_ReplaceItemInObjectCaseSensitive(snap, "tunnel", tun);
+    if (!json_set_item(snap, "tunnel", tun)) {
+        cJSON_Delete(tun);
+        cJSON_Delete(snap);
+        memset(token, 0, sizeof(token));
+        return send_error(ctx, 500, "INTERNAL_ERROR", NULL, "构造配置失败", true, 0);
+    }
     uint32_t new_rev = 0;
     char ec[40] = {0}, ef[40] = {0}, em[120] = {0};
-    esp_err_t err = config_store_commit(snap, expected, "tunnel_server", &new_rev,
-                                        ec, sizeof(ec), ef, sizeof(ef), em, sizeof(em));
+    esp_err_t err = config_store_commit_with_token(snap, expected, "tunnel_server",
+                                                   token_action != 0,
+                                                   token_action == 1 ? token : NULL,
+                                                   &new_rev,
+                                                   ec, sizeof(ec), ef, sizeof(ef), em, sizeof(em));
     cJSON_Delete(snap);
+    memset(token, 0, sizeof(token));
     if (err != ESP_OK) {
         return send_commit_error(ctx, err, ec, ef, em);
-    }
-    if (token_action == 1) {
-        if (config_store_set_tunnel_token(token) != ESP_OK) {
-            return send_error(ctx, 500, "TOKEN_STORE_FAILED", "deviceToken", "令牌保存失败", true, 0);
-        }
-    } else if (token_action == 2) {
-        config_store_set_tunnel_token(NULL);
     }
     tunnel_client_notify_config_changed();
     return send_ok(ctx, 200, build_server_view());
@@ -1709,19 +1689,21 @@ static esp_err_t tunnel_server_test_post(req_ctx_t *ctx)
     if (token_action == 0 && config_store_get_tunnel_token(saved_token)) {
         strlcpy(token, saved_token, sizeof(token));
     }
+    memset(saved_token, 0, sizeof(saved_token));
     if (!system_can_start_tool() || system_maintenance_lock()) {
         cJSON_Delete(tun);
+        memset(token, 0, sizeof(token));
         return send_error(ctx, 503, "LOW_RESOURCE", NULL, "设备资源不足或正在维护", true, 5);
     }
-    const cJSON *vh = cJSON_GetObjectItemCaseSensitive(tun, "host");
-    const cJSON *vp = cJSON_GetObjectItemCaseSensitive(tun, "port");
-    const cJSON *vt = cJSON_GetObjectItemCaseSensitive(tun, "tlsServerName");
-    const cJSON *vd = cJSON_GetObjectItemCaseSensitive(tun, "deviceId");
+    char device_id[17] = {0};
+    if (device_identity_tunnel_id(device_id) != ESP_OK) {
+        cJSON_Delete(tun);
+        memset(token, 0, sizeof(token));
+        return send_error(ctx, 500, "IDENTITY_UNAVAILABLE", NULL, "设备身份读取失败", true, 0);
+    }
     const cJSON *vm = cJSON_GetObjectItemCaseSensitive(tun, "maxSessions");
-    cJSON *res = tunnel_client_probe_server(vh ? vh->valuestring : "",
-                                            vp ? vp->valueint : 7443,
-                                            vt ? vt->valuestring : "",
-                                            vd ? vd->valuestring : "",
+    cJSON *res = tunnel_client_probe_server(YB_TUNNEL_SERVER_HOST, (int)YB_TUNNEL_SERVER_PORT,
+                                            YB_TUNNEL_SERVER_TLS_NAME, device_id,
                                             token, vm ? vm->valueint : YB_BOARD_MAX_SESSIONS,
                                             NULL, NULL, 0, NULL, 0);
     memset(token, 0, sizeof(token));
@@ -1804,9 +1786,9 @@ static esp_err_t tunnel_confirm_network_post(req_ctx_t *ctx)
         cJSON_Delete(snap);
         return send_error(ctx, 500, "INTERNAL_ERROR", NULL, "配置损坏", true, 0);
     }
-    cJSON_ReplaceItemInObjectCaseSensitive(tun, "boundProfileId", cJSON_CreateString(profile));
-    cJSON_ReplaceItemInObjectCaseSensitive(tun, "boundPrefix", cJSON_CreateString(prefix));
-    cJSON_ReplaceItemInObjectCaseSensitive(tun, "bindReviewRequired", cJSON_CreateBool(false));
+    json_set_item(tun, "boundProfileId", cJSON_CreateString(profile));
+    json_set_item(tun, "boundPrefix", cJSON_CreateString(prefix));
+    json_set_item(tun, "bindReviewRequired", cJSON_CreateBool(false));
     uint32_t new_rev = 0;
     char ec[40] = {0}, ef[40] = {0}, em[120] = {0};
     esp_err_t err = config_store_commit(snap, expected, "tunnel_binding", &new_rev,
@@ -1854,6 +1836,70 @@ static int max_sessions_from_snapshot(cJSON *snap)
     return YB_BOARD_MAX_SESSIONS;
 }
 
+static void generate_rule_id(char out[33], const cJSON *rules)
+{
+    for (int attempt = 0; attempt < 32; attempt++) {
+        uint32_t r = esp_random();
+        snprintf(out, 33, "r%08lx", (unsigned long)r);
+        bool exists = false;
+        for (const cJSON *it = rules ? rules->child : NULL; it; it = it->next) {
+            const cJSON *jid = cJSON_GetObjectItemCaseSensitive(it, "id");
+            if (jid && cJSON_IsString(jid) && strcmp(jid->valuestring, out) == 0) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists) return;
+    }
+    snprintf(out, 33, "r%08lx%04x", (unsigned long)esp_random(), (unsigned)(esp_random() & 0xffff));
+}
+
+static bool prepare_rule_for_write(cJSON *rule, const cJSON *rules, const char *path_id)
+{
+    if (!rule || !cJSON_IsObject(rule)) return false;
+    const cJSON *jid = cJSON_GetObjectItemCaseSensitive(rule, "id");
+    char id[33] = {0};
+    if (path_id) {
+        strlcpy(id, path_id, sizeof(id));
+        if (!jid || !cJSON_IsString(jid)) {
+            if (!json_set_item(rule, "id", cJSON_CreateString(id))) return false;
+        }
+    } else if (!jid || !cJSON_IsString(jid) || jid->valuestring[0] == '\0') {
+        generate_rule_id(id, rules);
+        if (!json_set_item(rule, "id", cJSON_CreateString(id))) return false;
+    } else {
+        strlcpy(id, jid->valuestring, sizeof(id));
+    }
+    const cJSON *jn = cJSON_GetObjectItemCaseSensitive(rule, "name");
+    if (!jn || !cJSON_IsString(jn) || jn->valuestring[0] == '\0') {
+        char auto_name[64];
+        snprintf(auto_name, sizeof(auto_name), "规则 %s", id);
+        if (!json_set_item(rule, "name", cJSON_CreateString(auto_name))) return false;
+    }
+    const cJSON *svc = cJSON_GetObjectItemCaseSensitive(rule, "serviceType");
+    const char *sv = (svc && cJSON_IsString(svc)) ? svc->valuestring : "tcp";
+    const cJSON *tp = cJSON_GetObjectItemCaseSensitive(rule, "targetPort");
+    if ((!tp || !cJSON_IsNumber(tp) || tp->valueint <= 0) &&
+        (strcmp(sv, "http") == 0 || strcmp(sv, "https") == 0)) {
+        if (!json_set_item(rule, "targetPort",
+                           cJSON_CreateNumber(strcmp(sv, "http") == 0 ? 80 : 443))) {
+            return false;
+        }
+    }
+    if (strcmp(sv, "https") == 0) {
+        const cJSON *tn = cJSON_GetObjectItemCaseSensitive(rule, "tlsName");
+        if (!tn || (cJSON_IsString(tn) && tn->valuestring[0] == '\0')) {
+            const cJSON *th = cJSON_GetObjectItemCaseSensitive(rule, "targetHost");
+            if (th && cJSON_IsString(th)) {
+                if (!json_set_item(rule, "tlsName", cJSON_CreateString(th->valuestring))) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 static esp_err_t tunnel_rules_post(req_ctx_t *ctx)
 {
     if (!require_auth(ctx, true)) return ESP_OK;
@@ -1869,6 +1915,11 @@ static esp_err_t tunnel_rules_post(req_ctx_t *ctx)
         return send_error(ctx, 500, "INTERNAL_ERROR", NULL, "读取配置失败", true, 0);
     }
     int max_sessions = max_sessions_from_snapshot(snap);
+    if (!prepare_rule_for_write(body, rules, NULL)) {
+        cJSON_Delete(body);
+        cJSON_Delete(snap);
+        return send_error(ctx, 500, "INTERNAL_ERROR", NULL, "构造规则失败", true, 0);
+    }
     config_normalize_rule(body, max_sessions);
     const cJSON *jid = cJSON_GetObjectItemCaseSensitive(body, "id");
     char id[33] = {0};
@@ -1923,9 +1974,8 @@ static esp_err_t tunnel_rule_put(req_ctx_t *ctx, const char *id)
         cJSON_Delete(body);
         return send_error(ctx, 500, "INTERNAL_ERROR", NULL, "读取配置失败", true, 0);
     }
-    config_normalize_rule(body, max_sessions_from_snapshot(snap));
-    const cJSON *jid = cJSON_GetObjectItemCaseSensitive(body, "id");
-    if (!jid || !cJSON_IsString(jid) || strcmp(jid->valuestring, id) != 0) {
+    const cJSON *jid0 = cJSON_GetObjectItemCaseSensitive(body, "id");
+    if (jid0 && (!cJSON_IsString(jid0) || strcmp(jid0->valuestring, id) != 0)) {
         cJSON_Delete(body);
         cJSON_Delete(snap);
         return send_error(ctx, 422, "VALIDATION_FAILED", "id", "规则 ID 必须与路径一致且只读", false, 0);
@@ -1936,6 +1986,12 @@ static esp_err_t tunnel_rule_put(req_ctx_t *ctx, const char *id)
         cJSON_Delete(snap);
         return send_error(ctx, 404, "RULE_NOT_FOUND", NULL, "规则不存在", false, 0);
     }
+    if (!prepare_rule_for_write(body, rules, id)) {
+        cJSON_Delete(body);
+        cJSON_Delete(snap);
+        return send_error(ctx, 500, "INTERNAL_ERROR", NULL, "构造规则失败", true, 0);
+    }
+    config_normalize_rule(body, max_sessions_from_snapshot(snap));
     /* replace in place preserving array order */
     cJSON *copy = cJSON_Duplicate(body, true);
     cJSON_Delete(body);
@@ -1998,7 +2054,10 @@ static esp_err_t tunnel_rule_enable_disable(req_ctx_t *ctx, const char *id, bool
         cJSON_Delete(snap);
         return send_error(ctx, 404, "RULE_NOT_FOUND", NULL, "规则不存在", false, 0);
     }
-    cJSON_ReplaceItemInObjectCaseSensitive(cur, "enabled", cJSON_CreateBool(enable));
+    if (!json_set_item(cur, "enabled", cJSON_CreateBool(enable))) {
+        cJSON_Delete(snap);
+        return send_error(ctx, 500, "INTERNAL_ERROR", NULL, "更新规则状态失败", true, 0);
+    }
     uint32_t new_rev = 0;
     char ec[40] = {0}, ef[40] = {0}, em[120] = {0};
     esp_err_t err = config_store_commit(snap, expected, "tunnel_rule", &new_rev,
@@ -3052,16 +3111,92 @@ bool web_server_running(void)
     return s_server != NULL;
 }
 
-static esp_err_t register_route(httpd_handle_t server, const char *uri, httpd_method_t method,
-                                esp_err_t (*handler)(httpd_req_t *))
+typedef struct {
+    esp_err_t (*handler)(httpd_req_t *);
+    bool loopback_only;
+} route_entry_t;
+
+static route_entry_t s_routes[32];
+static int s_route_count;
+
+static bool local_peer_allowed(httpd_req_t *req)
 {
+    int fd = httpd_req_to_sockfd(req);
+    if (fd < 0) return false;
+    struct sockaddr_in peer;
+    memset(&peer, 0, sizeof(peer));
+    socklen_t plen = sizeof(peer);
+    if (getpeername(fd, (struct sockaddr *)&peer, &plen) != 0 || peer.sin_family != AF_INET) {
+        return false;
+    }
+    uint32_t ip = ntohl(peer.sin_addr.s_addr);
+    if ((ip >> 24) == 127) return true;
+    char peer_ip[16];
+    snprintf(peer_ip, sizeof(peer_ip), "%u.%u.%u.%u",
+             (unsigned)((ip >> 24) & 0xFF), (unsigned)((ip >> 16) & 0xFF),
+             (unsigned)((ip >> 8) & 0xFF), (unsigned)(ip & 0xFF));
+    char sta_ip[16] = {0};
+    return wifi_mgr_get_sta_info(sta_ip, sizeof(sta_ip), NULL, 0) &&
+           sta_ip[0] && strcmp(peer_ip, sta_ip) == 0;
+}
+
+static esp_err_t route_dispatch(httpd_req_t *req)
+{
+    route_entry_t *e = (route_entry_t *)req->user_ctx;
+    if (!e || !e->handler) return ESP_ERR_NOT_FOUND;
+    if (e->loopback_only && !local_peer_allowed(req)) {
+        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "forbidden");
+        return ESP_OK;
+    }
+    return e->handler(req);
+}
+
+static esp_err_t register_route(httpd_handle_t server, const char *uri, httpd_method_t method,
+                                esp_err_t (*handler)(httpd_req_t *), bool loopback_only)
+{
+    if (s_route_count >= (int)(sizeof(s_routes) / sizeof(s_routes[0]))) return ESP_ERR_NO_MEM;
+    route_entry_t *e = &s_routes[s_route_count++];
+    e->handler = handler;
+    e->loopback_only = loopback_only;
     httpd_uri_t u = {
         .uri = uri,
         .method = method,
-        .handler = handler,
-        .user_ctx = NULL,
+        .handler = route_dispatch,
+        .user_ctx = e,
     };
     return httpd_register_uri_handler(server, &u);
+}
+
+static esp_err_t register_all_routes(httpd_handle_t server, bool loopback_only)
+{
+    static const struct {
+        const char *uri;
+        httpd_method_t method;
+        esp_err_t (*handler)(httpd_req_t *);
+    } routes[] = {
+        { "/", HTTP_GET, root_get },
+        { "/setup", HTTP_GET, setup_page_get },
+        { "/login", HTTP_GET, login_page_get },
+        { "/admin", HTTP_GET, admin_page_get },
+        { "/assets/*", HTTP_GET, assets_get },
+        { "/api/v1/*", HTTP_GET, api_get },
+        { "/api/v1/*", HTTP_POST, api_post },
+        { "/api/v1/*", HTTP_PUT, api_put },
+        { "/api/v1/*", HTTP_DELETE, api_delete },
+        { "/api/*", HTTP_GET, legacy_api_handler },
+        { "/api/*", HTTP_POST, legacy_api_handler },
+        { "/api/*", HTTP_PUT, legacy_api_handler },
+        { "/api/*", HTTP_DELETE, legacy_api_handler },
+    };
+    for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
+        esp_err_t err = register_route(server, routes[i].uri, routes[i].method,
+                                       routes[i].handler, loopback_only);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "register %s failed: %s", routes[i].uri, esp_err_to_name(err));
+            return err;
+        }
+    }
+    return ESP_OK;
 }
 
 esp_err_t web_server_start(void)
@@ -3099,31 +3234,46 @@ esp_err_t web_server_start(void)
         s_server = NULL;
         return err;
     }
-#define REG(uri, method, fn) do { \
-        err = register_route(s_server, uri, method, fn); \
-        if (err != ESP_OK) { \
-            ESP_LOGE(TAG, "register %s failed: %s", uri, esp_err_to_name(err)); \
-            httpd_ssl_stop(s_server); \
-            s_server = NULL; \
-            return err; \
-        } \
-    } while (0)
-    REG("/", HTTP_GET, root_get);
-    REG("/setup", HTTP_GET, setup_page_get);
-    REG("/login", HTTP_GET, login_page_get);
-    REG("/admin", HTTP_GET, admin_page_get);
-    REG("/assets/*", HTTP_GET, assets_get);
-    REG("/api/v1/*", HTTP_GET, api_get);
-    REG("/api/v1/*", HTTP_POST, api_post);
-    REG("/api/v1/*", HTTP_PUT, api_put);
-    REG("/api/v1/*", HTTP_DELETE, api_delete);
-    REG("/api/*", HTTP_GET, legacy_api_handler);
-    REG("/api/*", HTTP_POST, legacy_api_handler);
-    REG("/api/*", HTTP_PUT, legacy_api_handler);
-    REG("/api/*", HTTP_DELETE, legacy_api_handler);
-#undef REG
+    err = register_all_routes(s_server, false);
+    if (err != ESP_OK) {
+        httpd_ssl_stop(s_server);
+        s_server = NULL;
+        return err;
+    }
     /* httpd_ssl_start() copied both PEM buffers; release the boot copies. */
     device_identity_release_pem();
     ESP_LOGI(TAG, "HTTPS server started on port 443 (max sockets %d)", YB_BOARD_MAX_HTTP_SOCKETS);
+
+    /* Loopback/self-only plain HTTP listener used when a tunnel rule exposes
+     * this management UI. Avoids a second TLS handshake per proxied request. */
+    if (!s_local_server) {
+        httpd_config_t lcfg = HTTPD_DEFAULT_CONFIG();
+        lcfg.server_port = YB_MGMT_LOCAL_HTTP_PORT;
+        lcfg.ctrl_port = ESP_HTTPD_DEF_CTRL_PORT + 2;
+        lcfg.max_open_sockets = 2;
+        lcfg.lru_purge_enable = true;
+        lcfg.max_uri_handlers = 28;
+        lcfg.max_resp_headers = 12;
+        lcfg.stack_size = 10240;
+        lcfg.task_priority = 5;
+        lcfg.recv_wait_timeout = 5;
+        lcfg.send_wait_timeout = 10;
+        lcfg.backlog_conn = 4;
+        lcfg.uri_match_fn = httpd_uri_match_wildcard;
+        esp_err_t lerr = httpd_start(&s_local_server, &lcfg);
+        if (lerr == ESP_OK) {
+            lerr = register_all_routes(s_local_server, true);
+            if (lerr != ESP_OK) {
+                httpd_stop(s_local_server);
+                s_local_server = NULL;
+            }
+        }
+        if (lerr != ESP_OK) {
+            ESP_LOGW(TAG, "local management HTTP listener unavailable: %s", esp_err_to_name(lerr));
+            s_local_server = NULL;
+        } else {
+            ESP_LOGI(TAG, "local management HTTP listener on port %d", YB_MGMT_LOCAL_HTTP_PORT);
+        }
+    }
     return ESP_OK;
 }

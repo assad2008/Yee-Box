@@ -1041,11 +1041,14 @@ func (s *Server) runDiagnostics(acc Account, targetType, target string) (map[str
 			add("authentication", "unverified", "未找到认证成功记录", "核对设备是否已启用并指向本节点")
 		}
 		// Control heartbeat.
-		switch controlStateOf(d, ctrl, now) {
+		_, bound := s.deviceBinding(d)
+		switch deviceControlState(d, ctrl, bound, now) {
 		case "online":
 			add("control_heartbeat", "pass", "心跳正常（最近 "+fmtTime(ctrl.LastPing)+"）", "")
 		case "heartbeat_paused":
 			add("control_heartbeat", "fail", "心跳暂停超过阈值，已停止派发新接入", "检查设备到节点的网络链路")
+		case "pending_binding":
+			add("control_heartbeat", "unverified", "设备尚未完成首次绑定", "请将设备令牌配置到 ESP32 并等待首次上线")
 		case "offline":
 			last := "无认证记录"
 			if len(hist) > 0 {

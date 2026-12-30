@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"yeebox/server/internal/audit"
+	"yeebox/server/internal/auth"
 	"yeebox/server/internal/policy"
 	"yeebox/server/internal/protocol"
 )
@@ -149,13 +150,24 @@ func (s *Server) authorizeChange(acc Account, cr *changeRequest, current, cand *
 			if cr.Device == nil {
 				return deny("device payload required")
 			}
-			if cr.Device.GroupID == "" || !inGroupScope(acc, cr.Device.GroupID) {
+			if cr.Device.GroupID == "" {
+				if len(acc.Groups) == 1 {
+					cr.Device.GroupID = acc.Groups[0]
+				} else {
+					return deny("you may only register devices in your assigned groups")
+				}
+			}
+			if !inGroupScope(acc, cr.Device.GroupID) {
 				return deny("you may only register devices in your assigned groups")
 			}
 			if current.GroupByID(cr.Device.GroupID) == nil {
 				return deny("group not found in your scope")
 			}
-		case "device.update", "device.enable", "device.disable", "device.retire", "device.renew", "device.credentials.add", "device.credentials.remove":
+		case "device.update", "device.enable", "device.disable", "device.retire", "device.renew",
+			"device.credentials.add", "device.credentials.remove",
+			"device.credentials.issue", "device.token.issue", "device.credentials.reissue",
+			"device.token.reissue", "device.reissue", "device.unbind",
+			"domain.pause", "domain.resume", "rule.pause", "rule.resume":
 			if _, ok := deviceVisible(acc, current, cr.DeviceID); !ok {
 				return &apiError{Status: 404, Code: "NOT_FOUND", Message: "device not found"}
 			}
@@ -260,6 +272,10 @@ func (s *Server) authorizeChange(acc Account, cr *changeRequest, current, cand *
 		case "entry.pause", "entry.resume":
 			if !entryVisible(acc, current, current.EntryByID(cr.EntryID)) {
 				return &apiError{Status: 404, Code: "NOT_FOUND", Message: "entry not found"}
+			}
+		case "domain.pause", "domain.resume", "rule.pause", "rule.resume":
+			if _, ok := deviceVisible(acc, current, cr.DeviceID); !ok {
+				return &apiError{Status: 404, Code: "NOT_FOUND", Message: "device not found"}
 			}
 		case "block.create":
 			if cr.Block == nil {
@@ -430,6 +446,13 @@ func (s *Server) handleChangesPreview(w http.ResponseWriter, r *http.Request) {
 		"verification": imp.Verification, "diff": diff, "digest": digest,
 		"target": target, "targetCount": count, "type": cr.Type,
 	}
+	if isTokenIssueType(cr.Type) || isDeviceConversion(cr, cur) {
+		resp["tokenIssuance"] = true
+		resp["tokenIssueNote"] = "提交后将一次性签发设备令牌，仅显示本次响应"
+	}
+	if isDomainPauseType(cr.Type) {
+		resp["rulePaused"] = !isDomainResumeType(cr.Type)
+	}
 	s.mu.Lock()
 	s.cleanupMapsLocked(now)
 	s.previews[id] = pv
@@ -522,6 +545,7 @@ func (s *Server) handleChangesApply(w http.ResponseWriter, r *http.Request) {
 	if !s.writesGuard(w, r) {
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	present, ok := parseIfMatch(r.Header.Get("If-Match"), s.store.Version())
 	if !present {
 		s.writeError(w, r, http.StatusPreconditionRequired, "PRECONDITION_REQUIRED", "If-Match policy version is required", "", s.store.ETag())
@@ -643,7 +667,18 @@ func (s *Server) handleChangesApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if status == http.StatusAccepted {
-		s.idempotencyStore(idemKey, ac.Account.ID, contentHash, status, body, now)
+		storeBody := body
+		if body != nil {
+			if _, hasSecrets := body["secrets"]; hasSecrets {
+				storeBody = make(map[string]any, len(body))
+				for k, v := range body {
+					if k != "secrets" {
+						storeBody[k] = v
+					}
+				}
+			}
+		}
+		s.idempotencyStore(idemKey, ac.Account.ID, contentHash, status, storeBody, now)
 		w.Header().Set("ETag", fmt.Sprintf(`"policy-%d"`, s.store.Version()))
 	}
 	s.writeJSON(w, r, status, body)
@@ -704,8 +739,55 @@ func (s *Server) executePreview(actor Account, actorSession *Session, pv *previe
 	policyApplied := false
 	var newPolicy *policy.Policy
 
+	// Server-generated device credentials are created only at apply/approval
+	// time and only added to the candidate being persisted; the preview and
+	// pending records never contain the plaintext token.
+	applyCand := pv.Candidate
+	issueToken := ""
+	issueDeviceID := ""
+	issueInternalID := ""
+	resetBinding := false
+	if pv.Request != nil {
+		convertingUpdate := isDeviceConversion(pv.Request, cur)
+		if isTokenIssueType(pv.Request.Type) || convertingUpdate {
+			applyCand = pv.Candidate.Clone()
+			raw, hash, genErr := auth.GenerateToken()
+			if genErr != nil {
+				s.finishFailed(op, changeID, actor, pv, reqID, "failed", "token generation failed: "+genErr.Error())
+				s.writeChangeAuditFailure(actor, pv, op.ID, reqID, genErr.Error())
+				return 0, nil, &apiError{Status: http.StatusInternalServerError, Code: "INTERNAL_ERROR", Message: "failed to generate device token"}
+			}
+			var dev *policy.Device
+			if pv.Request.Type == "device.create" {
+				if pv.Request.Device != nil {
+					dev = applyCand.DeviceByID(pv.Request.Device.ID)
+				}
+			} else {
+				dev = applyCand.DeviceByID(pv.Request.DeviceID)
+			}
+			if dev == nil {
+				s.finishFailed(op, changeID, actor, pv, reqID, "failed", "device not found for token issuance")
+				s.writeChangeAuditFailure(actor, pv, op.ID, reqID, "device not found")
+				return 0, nil, &apiError{Status: http.StatusNotFound, Code: "NOT_FOUND", Message: "device not found"}
+			}
+			dev.TokenSlots = []policy.TokenSlot{{
+				ID: "slot-" + policy.NewID("", 3), Hash: hash, Label: "issued", AddedAt: policy.FormatTime(now),
+			}}
+			dev.UpdatedAt = policy.FormatTime(now)
+			issueToken = raw
+			issueDeviceID = dev.ID
+			issueInternalID = dev.InternalID
+			resetBinding = pv.Request.ResetBinding || pv.Request.Type == "device.reissue" ||
+				pv.Request.Type == "device.unbind" || convertingUpdate
+		}
+	}
+
 	if pv.PolicyChanging {
-		applied, eff, err := s.store.ApplyChange(pv.Candidate, now, pv.Reason)
+		var unbindIDs []string
+		if resetBinding && issueInternalID != "" && (pv.Request == nil || pv.Request.Type != "device.retire") {
+			unbindIDs = []string{issueInternalID}
+		}
+		applied, eff, err := s.store.ApplyChangeWithUnbind(applyCand, now, pv.Reason, unbindIDs)
 		if err != nil {
 			s.finishFailed(op, changeID, actor, pv, reqID, "failed", "policy apply failed: "+err.Error())
 			status := http.StatusInternalServerError
@@ -728,6 +810,43 @@ func (s *Server) executePreview(actor Account, actorSession *Session, pv *previe
 				return 0, nil, &apiError{Status: http.StatusServiceUnavailable, Code: "RESULT_UNVERIFIED", Message: "policy persisted but runtime apply failed; management writes frozen", Suggestion: "operation " + op.ID}
 			}
 			s.app.SetPolicyEngine(s.store.Engine())
+		}
+		if resetBinding && issueInternalID != "" && s.app != nil && issueDeviceID != "" {
+			s.app.DisconnectControl(issueDeviceID, "UNBOUND")
+		}
+		if pv.Request != nil && isDomainPauseType(pv.Request.Type) {
+			paused := !isDomainResumeType(pv.Request.Type)
+			var internalID string
+			if d := applied.DeviceByID(pv.Request.DeviceID); d != nil {
+				internalID = d.InternalID
+			}
+			if internalID != "" {
+				var perr error
+				if s.app != nil {
+					perr = s.app.SetDomainPaused(internalID, pv.Request.RuleID, paused)
+				} else {
+					perr = s.store.SetDomainPaused(internalID, pv.Request.RuleID, paused)
+				}
+				if perr != nil {
+					warnings = append(warnings, "规则暂停状态更新失败: "+perr.Error())
+				}
+			}
+		}
+		if pv.Request != nil && pv.Request.Type == "device.retire" {
+			if old := cur.DeviceByID(pv.Request.DeviceID); old != nil && s.app != nil {
+				s.app.ClearDomainOwnersForInternal(old.InternalID)
+			}
+		}
+		if issueToken != "" {
+			secrets = map[string]any{
+				"deviceToken": issueToken,
+				"deviceId":    issueDeviceID,
+			}
+			if newPolicy != nil {
+				if dev := newPolicy.DeviceByID(issueDeviceID); dev != nil {
+					secrets["displayName"] = dev.DisplayName
+				}
+			}
 		}
 		s.installTelemetryFromPolicy(applied)
 		s.postPolicyApplyCleanup(pv, applied, cur, now, &opItems)
@@ -895,6 +1014,7 @@ func (s *Server) handleChangeApprove(w http.ResponseWriter, r *http.Request) {
 	if !s.writesGuard(w, r) {
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	if !canApprove(ac.Account) {
 		s.writeError(w, r, http.StatusForbidden, "FORBIDDEN", "role cannot approve changes", "", "")
 		return

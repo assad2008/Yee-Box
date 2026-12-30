@@ -2,8 +2,9 @@
 # Certbot deploy hook for the link.pubapp.dev YeeBox deployment.
 # Two certificates cover link.pubapp.dev under distinct Certbot lineages:
 # - link.pubapp.dev -> /etc/yeebox/{fullchain,privkey}.pem
-#   Used by the device access listener (7443) and by Nginx for
-#   https://link.pubapp.dev/boss. Reloads yeebox (SIGHUP) and nginx.
+#   SAN must include both link.pubapp.dev and *.link.pubapp.dev.
+#   Used by the device access listener (7443), Nginx management site and
+#   wildcard business entry. Reloads yeebox (SIGHUP) and nginx.
 # - link-boss       -> /etc/yeebox/admin/{fullchain,privkey}.pem
 #   Used by the loopback admin backend behind Nginx (127.0.0.1:9443).
 #   Restarts yeebox because the admin TLS certificate is loaded at startup.
@@ -18,6 +19,15 @@ case " ${RENEWED_DOMAINS:-} " in
     exit 1
     ;;
 esac
+if [ "${CERT_NAME}" = "link.pubapp.dev" ]; then
+  case " ${RENEWED_DOMAINS:-} " in
+    *" *.link.pubapp.dev "*) ;;
+    *)
+      echo "yeebox-cert-deploy: RENEWED_DOMAINS='${RENEWED_DOMAINS:-}' must also contain *.link.pubapp.dev" >&2
+      exit 1
+      ;;
+  esac
+fi
 
 case "$CERT_NAME" in
   link.pubapp.dev)

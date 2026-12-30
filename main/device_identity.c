@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "config_store.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_random.h"
@@ -19,6 +20,37 @@
 
 static const char *TAG = "identity";
 #define NS_FACTORY "yb_factory"
+
+static char s_tunnel_id[17];
+static bool s_tunnel_id_ready;
+static esp_err_t s_tunnel_id_err = ESP_ERR_INVALID_STATE;
+
+/* Stable 16-char Base32 tunnel device id backed by nvs/yb_factory key
+ * "tunnel_id". Generation/verification lives in config_store so the web UI,
+ * probe and runtime connection all share one implementation and one lock. */
+esp_err_t device_identity_tunnel_id(char out[17])
+{
+    if (out) out[0] = '\0';
+    if (s_tunnel_id_ready) {
+        if (out) memcpy(out, s_tunnel_id, 17);
+        return ESP_OK;
+    }
+    if (s_tunnel_id_err != ESP_ERR_INVALID_STATE) {
+        return s_tunnel_id_err;
+    }
+    char buf[17] = {0};
+    esp_err_t err = config_store_tunnel_id(buf);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "tunnel_id unavailable: %s", esp_err_to_name(err));
+        s_tunnel_id_err = err;
+        return err;
+    }
+    memcpy(s_tunnel_id, buf, 17);
+    s_tunnel_id_ready = true;
+    s_tunnel_id_err = ESP_OK;
+    if (out) memcpy(out, s_tunnel_id, 17);
+    return ESP_OK;
+}
 #define CERT_PEM_CAP 3072u
 #define KEY_PEM_CAP  1024u
 

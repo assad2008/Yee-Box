@@ -11,6 +11,10 @@
 extern "C" {
 #endif
 
+/* Loopback-only plain HTTP management listener used when the device exposes
+ * its own management UI through a tunnel rule. */
+#define YB_MGMT_LOCAL_HTTP_PORT 8080
+
 typedef bool (*tunnel_wifi_info_fn)(char *profile_id, size_t pid_sz,
                                     char *prefix, size_t prefix_sz,
                                     char *sta_ip, size_t ip_sz, void *arg);
@@ -47,6 +51,9 @@ bool tunnel_client_disconnect_session(const char *session_id);
 
 cJSON *tunnel_client_rules_view(void);
 cJSON *tunnel_client_rule_view(const char *id);
+/* True when host matches a currently published domain rule of this device.
+ * Lets the local management server accept requests forwarded by the tunnel. */
+bool tunnel_client_is_published_host(const char *host);
 bool tunnel_client_rule_retry(const char *id, char *code, size_t code_sz,
                               char *msg, size_t msg_sz);
 void tunnel_client_rule_probe_update(const char *id, const char *target_host,

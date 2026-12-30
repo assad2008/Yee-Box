@@ -77,13 +77,24 @@ type Options struct {
 	FirstFrameTimeout   time.Duration // 3s
 	AuthErrorTimeout    time.Duration // 3s
 	WriteTimeout        time.Duration // 5s control write blocking limit
-	PauseAfter          time.Duration // 30s without PING pauses dispatch
-	DeadAfter           time.Duration // 45s without PING closes generation
+	PauseAfter          time.Duration // 30s without PING pauses dispatch (legacy)
+	DeadAfter           time.Duration // 45s without PING closes generation (legacy)
+	DomainPauseAfter    time.Duration // 60s without PING pauses dispatch (domain)
+	DomainDeadAfter     time.Duration // 90s without PING closes generation (domain)
+	ReportInterval      time.Duration // heartbeat persistence batch interval (30s)
 	StatsInterval       time.Duration // 10s
 	WatchdogInterval    time.Duration // heartbeat checker tick
 	HandshakeSlots      int           // 16 global
 	PerIPHandshakeSlots int           // 4 per IP
 	Now                 func() time.Time
+
+	// Domain mode binding/heartbeat persistence hooks (backed by SQLite).
+	DomainBind           func(internalID, deviceID string, now time.Time) error
+	DomainBindAuthorized func(internalID, deviceID, tokenHash string, now time.Time) error
+	DomainBoundID        func(internalID string) (string, bool, error)
+	DomainDeviceIDTaken  func(deviceID string) (bool, error)
+	DomainPersistReports func(map[string]time.Time) error
+	DomainLastReported   func(internalID string) (time.Time, bool)
 }
 
 type queuedFrame struct {
@@ -126,18 +137,23 @@ func frameKindOf(msg protocol.Message) frameKind {
 
 // Control is one authenticated device control generation.
 type Control struct {
-	mgr       *Manager
-	deviceID  string
-	controlID string
-	conn      *tls.Conn
-	remoteIP  netip.Addr
-	dev       *config.Device
-	authCfg   *config.Config
-	limits    protocol.Limits
-	tokenHash string
-	createdAt time.Time
-	firmware  string
-	capacity  protocol.Capacity
+	mgr        *Manager
+	deviceID   string // management/config device id (registry key)
+	internalID string
+	reportedID string // protocol deviceId reported in AUTH
+	domainMode bool
+	pauseAfter time.Duration
+	deadAfter  time.Duration
+	controlID  string
+	conn       *tls.Conn
+	remoteIP   netip.Addr
+	dev        *config.Device
+	authCfg    *config.Config
+	limits     protocol.Limits
+	tokenHash  string
+	createdAt  time.Time
+	firmware   string
+	capacity   protocol.Capacity
 
 	reasonMu    sync.Mutex
 	closeReason string
@@ -163,8 +179,18 @@ type Control struct {
 // ControlID returns the 32-hex generation identifier.
 func (c *Control) ControlID() string { return c.controlID }
 
-// DeviceID returns the owning device id.
+// DeviceID returns the owning management device id.
 func (c *Control) DeviceID() string { return c.deviceID }
+
+// InternalID returns the stable server-side device identity.
+func (c *Control) InternalID() string { return c.internalID }
+
+// ReportedDeviceID returns the 16-character device id reported by firmware
+// (empty for legacy controls).
+func (c *Control) ReportedDeviceID() string { return c.reportedID }
+
+// DomainMode reports whether this control uses the domain-mode protocol.
+func (c *Control) DomainMode() bool { return c.domainMode }
 
 // RemoteIP returns the peer IP of the control connection.
 func (c *Control) RemoteIP() netip.Addr { return c.remoteIP }
@@ -204,7 +230,7 @@ func (c *Control) Paused() bool {
 	}
 	now := c.mgr.now()
 	last := c.lastPingTime()
-	return now.Sub(last) > c.mgr.opts.PauseAfter
+	return now.Sub(last) >= c.pauseAfter
 }
 
 // CloseReason returns the recorded shutdown reason (empty while active).
@@ -229,7 +255,7 @@ func (c *Control) AdmissionAllowed() bool {
 	c.hbMu.Lock()
 	last := c.lastPing
 	c.hbMu.Unlock()
-	return c.mgr.now().Sub(last) <= c.mgr.opts.PauseAfter
+	return c.mgr.now().Sub(last) < c.pauseAfter
 }
 
 func (c *Control) lastPingTime() time.Time {
@@ -245,14 +271,18 @@ func (c *Control) healthyAt(now time.Time) bool {
 	c.hbMu.Lock()
 	last := c.lastPing
 	c.hbMu.Unlock()
-	return now.Sub(last) <= c.mgr.opts.DeadAfter
+	return now.Sub(last) < c.deadAfter
 }
 
 func (c *Control) touchPing() {
+	now := c.mgr.now()
 	c.hbMu.Lock()
-	c.lastPing = c.mgr.now()
+	c.lastPing = now
 	c.pausedNotified = false
 	c.hbMu.Unlock()
+	if c.internalID != "" && c.domainMode && !c.closing.Load() && !c.closeRequested.Load() {
+		c.mgr.noteReport(c.internalID, now)
+	}
 }
 
 func (c *Control) enqueueFrame(frame []byte, kind frameKind, critical bool, closeAfter bool, closeReason string) bool {
@@ -478,14 +508,14 @@ func (c *Control) watchdogLoop() {
 		paused := c.pausedNotified
 		c.hbMu.Unlock()
 		since := now.Sub(last)
-		if since > c.mgr.opts.DeadAfter {
+		if since >= c.deadAfter {
 			c.mgr.log.Warn("heartbeat_timeout", "event", "heartbeat_timeout",
 				"deviceId", c.deviceID, "controlId", c.controlID,
 				"code", "HEARTBEAT_TIMEOUT", "durationMs", since.Milliseconds())
 			c.Shutdown("HEARTBEAT_TIMEOUT")
 			return
 		}
-		if since > c.mgr.opts.PauseAfter && !paused {
+		if since >= c.pauseAfter && !paused {
 			c.hbMu.Lock()
 			c.pausedNotified = true
 			c.hbMu.Unlock()
@@ -554,6 +584,7 @@ func (c *Control) Shutdown(reason string) {
 		}
 		_ = c.conn.SetDeadline(time.Now())
 		_ = c.conn.Close()
+		c.mgr.flushReportNow(c.internalID)
 		c.mgr.log.Info("control_closed", "event", "control_closed",
 			"deviceId", c.deviceID, "controlId", c.controlID,
 			"code", reason, "durationMs", c.mgr.now().Sub(c.createdAt).Milliseconds())

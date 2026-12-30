@@ -73,13 +73,20 @@ type TokenSlot struct {
 	AddedAt string `json:"addedAt,omitempty"`
 }
 
+const (
+	DeviceModeLegacy    = "legacy"
+	DeviceModeDomain    = "domain"
+	DefaultDomainSuffix = "link.pubapp.dev"
+)
+
 // Device is one managed device authorization.
 type Device struct {
 	InternalID     string      `json:"internalId"`
 	ID             string      `json:"id"`
+	Mode           string      `json:"mode,omitempty"`
 	DisplayName    string      `json:"displayName"`
 	GroupID        string      `json:"groupId"`
-	Owner          string      `json:"owner"`
+	Owner          string      `json:"owner,omitempty"`
 	Tags           []string    `json:"tags"`
 	Purpose        string      `json:"purpose"`
 	Enabled        bool        `json:"enabled"`
@@ -298,6 +305,7 @@ func DefaultNode(host *config.Config) NodeSettings {
 	}
 	return NodeSettings{
 		DisplayName: "YeeBox 节点", Environment: "生产", Owner: "ops",
+		Domain:   DefaultDomainSuffix,
 		Timezone: "UTC", MaxSessions: ms, MaxPending: mp, MaxQueued: mq, QueueTimeoutMs: qt,
 		ReservedPorts: []int{}, Retention: DefaultRetention(),
 	}
@@ -333,8 +341,12 @@ func FromHost(host *config.Config) *Policy {
 				ID: fmt.Sprintf("slot-%d", i+1), Hash: h, Label: "inline", AddedAt: now,
 			})
 		}
+		mode := d.Mode
+		if mode == "" {
+			mode = DeviceModeLegacy
+		}
 		p.Devices = append(p.Devices, Device{
-			InternalID: NewID("dev_", 8), ID: d.ID, DisplayName: d.ID, GroupID: "",
+			InternalID: NewID("dev_", 8), ID: d.ID, Mode: mode, DisplayName: d.ID, GroupID: "",
 			Owner: "", Tags: []string{}, Purpose: "inline", Enabled: d.Enabled,
 			RegisteredOnly: false, TokenSlots: slots,
 			PortRanges: cloneRanges(d.PortRanges), SourceCidrs: append([]string(nil), d.SourceCidrs...),
@@ -496,6 +508,20 @@ func (p *Policy) DeviceByID(id string) *Device {
 	return nil
 }
 
+// DeviceByInternalID returns a pointer to the device with the stable x
+// internal identity.
+func (p *Policy) DeviceByInternalID(internalID string) *Device {
+	for i := range p.Devices {
+		if p.Devices[i].InternalID == internalID {
+			return &p.Devices[i]
+		}
+	}
+	return nil
+}
+
+// IsDomain reports whether the device uses domain-mode registration.
+func (d *Device) IsDomain() bool { return d != nil && d.Mode == DeviceModeDomain }
+
 // EntryByID returns a pointer to the current entry.
 func (p *Policy) EntryByID(id string) *Entry {
 	for i := range p.Entries {
@@ -572,6 +598,20 @@ func (p *Policy) Validate(host *config.Config) error {
 	if _, err := time.LoadLocation(node.Timezone); err != nil {
 		return fmt.Errorf("node.timezone: unknown timezone %q", node.Timezone)
 	}
+	if node.Domain != "" {
+		if len(node.Domain) > 253 || !protocol.ValidTLSServerName(node.Domain) || strings.Contains(node.Domain, "*") || !strings.Contains(node.Domain, ".") {
+			return fmt.Errorf("node.domain: invalid domain suffix %q", node.Domain)
+		}
+		// Require a lowercase DNS name suffix, not an IPv4 literal.
+		if _, isIP := protocol.ParseCanonicalIPv4(node.Domain); isIP {
+			return fmt.Errorf("node.domain: must be a DNS name")
+		}
+		for _, lab := range strings.Split(node.Domain, ".") {
+			if !protocol.ValidSubdomainLabel(lab) {
+				return fmt.Errorf("node.domain: invalid label %q", lab)
+			}
+		}
+	}
 	for i, port := range node.ReservedPorts {
 		if port < 1 || port > 65535 {
 			return fmt.Errorf("node.reservedPorts[%d]: port %d out of range", i, port)
@@ -632,11 +672,27 @@ func (p *Policy) Validate(host *config.Config) error {
 				}
 			}
 		}
-		if err := protocol.CheckPortRanges(d.PortRanges, config.MaxPortRanges); err != nil {
-			return fmt.Errorf("%s.portRanges: %v", loc, err)
+		mode := d.Mode
+		if mode == "" {
+			mode = DeviceModeLegacy
 		}
-		if err := protocol.CheckSourceCidrs(d.SourceCidrs, config.MaxSourceCidrs); err != nil {
-			return fmt.Errorf("%s.sourceCidrs: %v", loc, err)
+		if mode != DeviceModeLegacy && mode != DeviceModeDomain {
+			return fmt.Errorf("%s.mode: must be legacy or domain", loc)
+		}
+		domain := mode == DeviceModeDomain
+		if len(d.PortRanges) > 0 {
+			if err := protocol.CheckPortRanges(d.PortRanges, config.MaxPortRanges); err != nil {
+				return fmt.Errorf("%s.portRanges: %v", loc, err)
+			}
+		} else if !domain {
+			return fmt.Errorf("%s.portRanges: legacy devices require 1..%d ranges", loc, config.MaxPortRanges)
+		}
+		if len(d.SourceCidrs) > 0 {
+			if err := protocol.CheckSourceCidrs(d.SourceCidrs, config.MaxSourceCidrs); err != nil {
+				return fmt.Errorf("%s.sourceCidrs: %v", loc, err)
+			}
+		} else if !domain {
+			return fmt.Errorf("%s.sourceCidrs: legacy devices require 1..%d entries", loc, config.MaxSourceCidrs)
 		}
 		if d.MaxRules < 1 || d.MaxRules > config.MaxDeviceRules {
 			return fmt.Errorf("%s.maxRules: out of range", loc)
@@ -995,9 +1051,14 @@ func (p *Policy) CompileAt(host *config.Config, now time.Time) (*config.Config, 
 		for _, r := range d.PortRanges {
 			ranges = append(ranges, []int{r[0], r[1]})
 		}
+		mode := d.Mode
+		if mode == "" {
+			mode = DeviceModeLegacy
+		}
 		devs = append(devs, map[string]any{
-			"id": d.ID, "enabled": enabled, "tokenHashes": hashes,
-			"portRanges": ranges, "sourceCidrs": append([]string(nil), d.SourceCidrs...),
+			"id": d.ID, "internalId": d.InternalID, "mode": mode, "enabled": enabled,
+			"tokenHashes": hashes,
+			"portRanges":  ranges, "sourceCidrs": append([]string(nil), d.SourceCidrs...),
 			"maxRules": d.MaxRules, "maxSessions": d.MaxSessions,
 			"maxPending": d.MaxPending, "maxQueued": d.MaxQueued,
 			"bandwidthKbps": d.BandwidthKbps,
@@ -1006,6 +1067,7 @@ func (p *Policy) CompileAt(host *config.Config, now time.Time) (*config.Config, 
 	doc := map[string]any{
 		"listen": host.Listen, "publicBind": host.PublicBind,
 		"certFile": host.CertFile, "keyFile": host.KeyFile,
+		"businessListen": host.BusinessListen, "upstreamCaFile": host.UpstreamCAFile,
 		"reservedPorts": reserved,
 		"maxSessions":   p.Node.MaxSessions, "maxPending": p.Node.MaxPending,
 		"maxQueued": p.Node.MaxQueued, "queueTimeoutMs": p.Node.QueueTimeoutMs,

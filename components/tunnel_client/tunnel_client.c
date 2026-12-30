@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 #include "freertos/FreeRTOS.h"
@@ -36,9 +37,9 @@ static const char *TAG = "tunnel";
 #define LIVE_SESSIONS_MAX   YB_BOARD_MAX_SESSIONS
 #define CTRL_EVT_Q_LEN      16
 #define MAX_PING_OUTSTANDING 3
-#define PING_INTERVAL_MS    15000
-#define HEARTBEAT_SUSPECT_MS 30000
-#define HEARTBEAT_DEAD_MS   45000
+#define PING_INTERVAL_MS    30000
+#define HEARTBEAT_SUSPECT_MS 60000
+#define HEARTBEAT_DEAD_MS   90000
 #define OPEN_TO_READY_LIMIT_MS 16000
 #define BIND_TO_READY_MS    2000
 
@@ -74,23 +75,17 @@ typedef struct {
     bool enabled;
 
     /* forwarding fields included in snapshot and hash */
-    uint16_t remote_port;
-    char allowed[YB_BOARD_MAX_SOURCES][20];
-    int allowed_count;
     int max_sessions;
     int idle_timeout_sec;
     int bandwidth_kbps;
     char target_host[254];
     uint16_t target_port;
-    char connect_timeout_ms_buf_unused[1];
+    char tls_name[254];
+    char subdomain[64];
 
     /* display fields */
     char name[49];
     char service_type[8];
-    bool has_public_host;
-    char public_host[254];
-    bool has_public_port;
-    uint16_t public_port;
     int connect_timeout_ms;
 
     /* sync state */
@@ -98,7 +93,8 @@ typedef struct {
     bool gen_assigned;
     bool needs_new_gen;
     rule_sync_t sync_state;
-    uint16_t bound_port;
+    bool has_published_host;
+    char published_host[254];
     char last_code[32];
 
     /* target probe state: 0 unknown, 1 reachable, 2 unreachable */
@@ -384,20 +380,20 @@ static bool ip_in_cidr_u32(uint32_t ip, const char *cidr, bool exclude_net_bcast
     return true;
 }
 
-static bool ip_in_any_source(const char *ip, const rule_rt_t *r)
-{
-    uint32_t addr = 0;
-    if (!ip_to_u32(ip, &addr)) return false;
-    for (int i = 0; i < r->allowed_count; i++) {
-        if (ip_in_cidr_u32(addr, r->allowed[i], false)) return true;
-    }
-    return false;
-}
-
 static bool target_ip_allowed(const char *ip, const session_t *s)
 {
     uint32_t addr = 0;
     if (!ip_to_u32(ip, &addr)) return false;
+    /* Explicit self-management exposure: HTTPS back-to-origin to this
+     * device's own management server on port 443 may use loopback or the
+     * device's current STA address. Other ports remain blocked. */
+    if (s->target_port == 443 || s->target_port == YB_MGMT_LOCAL_HTTP_PORT) {
+        if (addr == 0x7F000001u) return true;
+        if (s->sta_ip[0]) {
+            uint32_t self = 0;
+            if (ip_to_u32(s->sta_ip, &self) && addr == self) return true;
+        }
+    }
     /* banned ranges / special addresses */
     if ((addr >> 24) == 0 || (addr >> 24) == 127 ||
         (addr >> 16) == 0xA9FEu || (addr >> 24) >= 224) {
@@ -416,15 +412,13 @@ static bool target_ip_allowed(const char *ip, const session_t *s)
         uint32_t node = 0;
         if (ip_to_u32(s->server_ip, &node) && addr == node) return false;
     }
-    /* current STA network (private only) */
+    /* Only private IPv4 targets are eligible. */
+    if (!config_ipv4_private(ip)) return false;
+    /* Same subnet as the current STA (using the actual prefix mask). */
     if (s->wifi_prefix[0] && ip_in_cidr_u32(addr, s->wifi_prefix, true)) {
-        uint32_t net = 0;
-        int prefix = 0;
-        if (cidr_parse(s->wifi_prefix, &net, &prefix) &&
-            (prefix == 8 || prefix == 12 || prefix == 16)) {
-            return true;
-        }
+        return true;
     }
+    /* Cross-subnet private targets require explicit extraTargetCidrs. */
     for (int i = 0; i < s->extra_count; i++) {
         if (ip_in_cidr_u32(addr, s->extra_cidrs[i], true)) {
             return true;
@@ -653,8 +647,10 @@ static uint32_t rule_fingerprint(const cJSON *rule, session_t *unused)
 {
     (void)unused;
     uint32_t h = fnv_init();
-    const cJSON *v = cJSON_GetObjectItemCaseSensitive(rule, "remotePort");
-    h = fnv_u32(h, v ? (uint32_t)v->valuedouble : 0);
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(rule, "serviceType");
+    h = fnv_str(h, (v && cJSON_IsString(v)) ? v->valuestring : "tcp");
+    v = cJSON_GetObjectItemCaseSensitive(rule, "subdomain");
+    h = fnv_str(h, (v && cJSON_IsString(v)) ? v->valuestring : "");
     v = cJSON_GetObjectItemCaseSensitive(rule, "maxSessions");
     h = fnv_u32(h, v ? (uint32_t)v->valuedouble : 0);
     v = cJSON_GetObjectItemCaseSensitive(rule, "idleTimeoutSec");
@@ -667,22 +663,8 @@ static uint32_t rule_fingerprint(const cJSON *rule, session_t *unused)
     h = fnv_str(h, th);
     v = cJSON_GetObjectItemCaseSensitive(rule, "targetPort");
     h = fnv_u32(h, v ? (uint32_t)v->valuedouble : 0);
-    const cJSON *src = cJSON_GetObjectItemCaseSensitive(rule, "allowedSources");
-    const char *list[YB_BOARD_MAX_SOURCES];
-    int n = 0;
-    if (src && cJSON_IsArray(src)) {
-        for (const cJSON *it = src->child; it && n < YB_BOARD_MAX_SOURCES; it = it->next) {
-            if (cJSON_IsString(it)) list[n++] = it->valuestring;
-        }
-    }
-    for (int i = 1; i < n; i++) {
-        for (int j = i; j > 0 && strcmp(list[j - 1], list[j]) > 0; j--) {
-            const char *tmp = list[j];
-            list[j] = list[j - 1];
-            list[j - 1] = tmp;
-        }
-    }
-    for (int i = 0; i < n; i++) h = fnv_str(h, list[i]);
+    v = cJSON_GetObjectItemCaseSensitive(rule, "tlsName");
+    h = fnv_str(h, (v && cJSON_IsString(v)) ? v->valuestring : "");
     return h;
 }
 
@@ -796,18 +778,12 @@ static bool reload_config(bool *rules_changed, bool *enabled_now, bool *review_n
     if (enabled_now) *enabled_now = false;
     if (review_now) *review_now = false;
 
-    cJSON *snap = config_store_get_snapshot();
-    if (!snap) return false;
-    cJSON *creds = config_store_get_credentials();
+    cJSON *snap = NULL;
     char token[44] = {0};
     bool token_set = false;
-    if (creds) {
-        cJSON *jt = cJSON_GetObjectItemCaseSensitive(creds, "tunnelToken");
-        if (jt && cJSON_IsString(jt) && jt->valuestring[0]) {
-            strlcpy(token, jt->valuestring, sizeof(token));
-            token_set = true;
-        }
-        cJSON_Delete(creds);
+    if (config_store_get_tunnel_state(&snap, token, &token_set) != ESP_OK || !snap) {
+        if (snap) cJSON_Delete(snap);
+        return false;
     }
     char wifi_profile[33] = {0}, wifi_prefix[20] = {0}, sta_ip[16] = {0};
     bool wifi_online = false;
@@ -819,18 +795,19 @@ static bool reload_config(bool *rules_changed, bool *enabled_now, bool *review_n
     cfg_cache_t next;
     memset(&next, 0, sizeof(next));
     const cJSON *tun = cJSON_GetObjectItemCaseSensitive(snap, "tunnel");
+    /* Server endpoint is fixed and shared by control, probe, reconnect and data
+     * connections; snapshot host/port/TLS fields are legacy and ignored. */
+    strlcpy(next.host, YB_TUNNEL_SERVER_HOST, sizeof(next.host));
+    next.port = YB_TUNNEL_SERVER_PORT;
+    strlcpy(next.tls_name, YB_TUNNEL_SERVER_TLS_NAME, sizeof(next.tls_name));
+    char identity_id[17] = {0};
+    if (config_store_tunnel_id(identity_id) == ESP_OK) {
+        strlcpy(next.device_id, identity_id, sizeof(next.device_id));
+    }
     if (tun && cJSON_IsObject(tun)) {
         const cJSON *v;
         v = cJSON_GetObjectItemCaseSensitive(tun, "enabled");
         next.enabled = cJSON_IsTrue(v);
-        v = cJSON_GetObjectItemCaseSensitive(tun, "host");
-        if (v && cJSON_IsString(v)) strlcpy(next.host, v->valuestring, sizeof(next.host));
-        v = cJSON_GetObjectItemCaseSensitive(tun, "port");
-        next.port = (v && cJSON_IsNumber(v)) ? (uint16_t)v->valuedouble : 7443;
-        v = cJSON_GetObjectItemCaseSensitive(tun, "tlsServerName");
-        if (v && cJSON_IsString(v)) strlcpy(next.tls_name, v->valuestring, sizeof(next.tls_name));
-        v = cJSON_GetObjectItemCaseSensitive(tun, "deviceId");
-        if (v && cJSON_IsString(v)) strlcpy(next.device_id, v->valuestring, sizeof(next.device_id));
         v = cJSON_GetObjectItemCaseSensitive(tun, "maxSessions");
         next.max_sessions = (v && cJSON_IsNumber(v)) ? (int)v->valuedouble : YB_BOARD_MAX_SESSIONS;
         v = cJSON_GetObjectItemCaseSensitive(tun, "extraTargetCidrs");
@@ -846,7 +823,6 @@ static bool reload_config(bool *rules_changed, bool *enabled_now, bool *review_n
         v = cJSON_GetObjectItemCaseSensitive(tun, "bindReviewRequired");
         next.bind_review_required = cJSON_IsTrue(v);
     }
-    if (next.tls_name[0] == '\0') strlcpy(next.tls_name, next.host, sizeof(next.tls_name));
     strlcpy(next.token, token, sizeof(next.token));
     next.token_set = token_set;
     strlcpy(next.wifi_profile, wifi_profile, sizeof(next.wifi_profile));
@@ -907,6 +883,7 @@ static bool reload_config(bool *rules_changed, bool *enabled_now, bool *review_n
         } else {
             seen[(int)(rt - s_rules)] = true;
         }
+        strlcpy(rt->id, id, sizeof(rt->id));
         uint32_t fp = rule_fingerprint(r, NULL);
         bool was_enabled = rt->enabled;
         const cJSON *v;
@@ -923,15 +900,12 @@ static bool reload_config(bool *rules_changed, bool *enabled_now, bool *review_n
         v = cJSON_GetObjectItemCaseSensitive(r, "serviceType");
         strlcpy(rt->service_type, (v && cJSON_IsString(v)) ? v->valuestring : "tcp",
                 sizeof(rt->service_type));
-        rt->has_public_host = (v = cJSON_GetObjectItemCaseSensitive(r, "publicHost")) &&
-                              cJSON_IsString(v) && cJSON_IsString(v) && v->valuestring[0];
-        if (rt->has_public_host) strlcpy(rt->public_host, v->valuestring, sizeof(rt->public_host));
-        else rt->public_host[0] = '\0';
-        v = cJSON_GetObjectItemCaseSensitive(r, "publicPort");
-        rt->has_public_port = (v && cJSON_IsNumber(v));
-        rt->public_port = rt->has_public_port ? (uint16_t)v->valuedouble : 0;
-        v = cJSON_GetObjectItemCaseSensitive(r, "remotePort");
-        rt->remote_port = (v && cJSON_IsNumber(v)) ? (uint16_t)v->valuedouble : 0;
+        v = cJSON_GetObjectItemCaseSensitive(r, "subdomain");
+        strlcpy(rt->subdomain, (v && cJSON_IsString(v)) ? v->valuestring : "",
+                sizeof(rt->subdomain));
+        v = cJSON_GetObjectItemCaseSensitive(r, "tlsName");
+        strlcpy(rt->tls_name, (v && cJSON_IsString(v)) ? v->valuestring : "",
+                sizeof(rt->tls_name));
         v = cJSON_GetObjectItemCaseSensitive(r, "targetHost");
         if (v && cJSON_IsString(v)) strlcpy(rt->target_host, v->valuestring, sizeof(rt->target_host));
         v = cJSON_GetObjectItemCaseSensitive(r, "targetPort");
@@ -944,15 +918,6 @@ static bool reload_config(bool *rules_changed, bool *enabled_now, bool *review_n
         rt->idle_timeout_sec = (v && cJSON_IsNumber(v)) ? (int)v->valuedouble : 60;
         v = cJSON_GetObjectItemCaseSensitive(r, "bandwidthKbps");
         rt->bandwidth_kbps = (v && cJSON_IsNumber(v)) ? (int)v->valuedouble : 0;
-        rt->allowed_count = 0;
-        v = cJSON_GetObjectItemCaseSensitive(r, "allowedSources");
-        if (v && cJSON_IsArray(v)) {
-            for (const cJSON *it = v->child; it && rt->allowed_count < YB_BOARD_MAX_SOURCES; it = it->next) {
-                if (cJSON_IsString(it)) {
-                    strlcpy(rt->allowed[rt->allowed_count++], it->valuestring, sizeof(rt->allowed[0]));
-                }
-            }
-        }
 
         bool forwarding_changed = is_new ? false : (fp_changed ||
             (was_enabled != en && (was_enabled || en)));
@@ -966,7 +931,8 @@ static bool reload_config(bool *rules_changed, bool *enabled_now, bool *review_n
             rt->gen_assigned = false;
             rt->needs_new_gen = en;
             rt->gen = 0;
-            rt->bound_port = 0;
+            rt->has_published_host = false;
+            rt->published_host[0] = '\0';
             rt->last_code[0] = '\0';
             rt->sync_state = en ? RS_PENDING : RS_DISABLED;
             rt->target_state = 0;
@@ -979,6 +945,17 @@ static bool reload_config(bool *rules_changed, bool *enabled_now, bool *review_n
             /* target may have changed: clear probe result if hash changed */
             rt->target_state = 0;
             rt->target_checked_wall = 0;
+            if (en) {
+                cancel_sessions_for_rule_locked(id, YB_CODE_STALE_RULE, s_connected);
+                rt->gen_assigned = false;
+                rt->needs_new_gen = true;
+                rt->gen = 0;
+                rt->has_published_host = false;
+                rt->published_host[0] = '\0';
+                rt->last_code[0] = '\0';
+                rt->sync_state = RS_PENDING;
+                any_changed = true;
+            }
         }
     }
     for (int i = 0; i < YB_BOARD_MAX_RULES; i++) {
@@ -1551,19 +1528,21 @@ static bool send_frame_ctrl(esp_tls_t *tls, const uint8_t *frame, size_t len)
 
 static void build_limits_json(const yb_limits_t *lim, cJSON *out)
 {
-    cJSON *ranges = cJSON_CreateArray();
-    for (int i = 0; i < lim->port_range_count; i++) {
-        cJSON *pair = cJSON_CreateArray();
-        cJSON_AddItemToArray(pair, cJSON_CreateNumber(lim->port_ranges[i].lo));
-        cJSON_AddItemToArray(pair, cJSON_CreateNumber(lim->port_ranges[i].hi));
-        cJSON_AddItemToArray(ranges, pair);
+    if (!lim->domain) {
+        cJSON *ranges = cJSON_CreateArray();
+        for (int i = 0; i < lim->port_range_count; i++) {
+            cJSON *pair = cJSON_CreateArray();
+            cJSON_AddItemToArray(pair, cJSON_CreateNumber(lim->port_ranges[i].lo));
+            cJSON_AddItemToArray(pair, cJSON_CreateNumber(lim->port_ranges[i].hi));
+            cJSON_AddItemToArray(ranges, pair);
+        }
+        cJSON_AddItemToObject(out, "portRanges", ranges);
+        cJSON *srcs = cJSON_CreateArray();
+        for (int i = 0; i < lim->source_cidr_count; i++) {
+            cJSON_AddItemToArray(srcs, cJSON_CreateString(lim->source_cidrs[i]));
+        }
+        cJSON_AddItemToObject(out, "sourceCidrs", srcs);
     }
-    cJSON_AddItemToObject(out, "portRanges", ranges);
-    cJSON *srcs = cJSON_CreateArray();
-    for (int i = 0; i < lim->source_cidr_count; i++) {
-        cJSON_AddItemToArray(srcs, cJSON_CreateString(lim->source_cidrs[i]));
-    }
-    cJSON_AddItemToObject(out, "sourceCidrs", srcs);
     cJSON_AddNumberToObject(out, "maxRules", lim->max_rules);
     cJSON_AddNumberToObject(out, "maxSessions", lim->max_sessions);
     cJSON_AddNumberToObject(out, "maxPending", lim->max_pending);
@@ -1605,7 +1584,8 @@ static bool send_rule_snapshot(esp_tls_t *tls, bool *has_pending, uint32_t *pend
                 s_rules[i].gen = 0;
                 s_rules[i].gen_assigned = false;
                 s_rules[i].needs_new_gen = false;
-                s_rules[i].bound_port = 0;
+                s_rules[i].has_published_host = false;
+                s_rules[i].published_host[0] = '\0';
             }
         }
         n = 0;
@@ -1617,7 +1597,8 @@ static bool send_rule_snapshot(esp_tls_t *tls, bool *has_pending, uint32_t *pend
                 rt->gen = new_rev;
                 rt->gen_assigned = true;
                 rt->needs_new_gen = false;
-                rt->bound_port = 0;
+                rt->has_published_host = false;
+                rt->published_host[0] = '\0';
                 rt->last_code[0] = '\0';
                 rt->sync_state = RS_SYNCING;
             }
@@ -1626,10 +1607,12 @@ static bool send_rule_snapshot(esp_tls_t *tls, bool *has_pending, uint32_t *pend
             memset(w, 0, sizeof(*w));
             strlcpy(w->id, rt->id, sizeof(w->id));
             w->gen = rt->gen;
-            w->remote_port = rt->remote_port;
-            w->allowed_source_count = rt->allowed_count;
-            for (int k = 0; k < rt->allowed_count; k++) {
-                strlcpy(w->allowed_sources[k], rt->allowed[k], sizeof(w->allowed_sources[0]));
+            w->domain = true;
+            strlcpy(w->service_type, rt->service_type, sizeof(w->service_type));
+            strlcpy(w->subdomain, rt->subdomain, sizeof(w->subdomain));
+            if (strcmp(rt->service_type, "https") == 0) {
+                const char *tls = rt->tls_name[0] ? rt->tls_name : rt->target_host;
+                strlcpy(w->tls_name, tls, sizeof(w->tls_name));
             }
             w->max_sessions = rt->max_sessions;
             w->idle_timeout_sec = rt->idle_timeout_sec;
@@ -1792,7 +1775,8 @@ static void run_connection(conn_result_t *res)
             s_rules[i].gen = 0;
             s_rules[i].gen_assigned = false;
             s_rules[i].needs_new_gen = s_rules[i].enabled;
-            s_rules[i].bound_port = 0;
+            s_rules[i].has_published_host = false;
+            s_rules[i].published_host[0] = '\0';
             s_rules[i].last_code[0] = '\0';
             if (s_rules[i].enabled) s_rules[i].sync_state = RS_PENDING;
         }
@@ -1825,12 +1809,18 @@ static void run_connection(conn_result_t *res)
     uint32_t auth_req = 1;
     s_req_seq = auth_req;
     size_t flen = 0;
+    char identity_id[17] = {0};
+    if (config_store_tunnel_id(identity_id) != ESP_OK) {
+        esp_tls_conn_destroy(tls);
+        strlcpy(code, "IDENTITY_UNAVAILABLE", sizeof(code));
+        goto fail;
+    }
     const esp_app_desc_t *desc = esp_app_get_description();
     int capacity_max_sessions = cfg->max_sessions > 0 ? cfg->max_sessions : YB_BOARD_MAX_SESSIONS;
     if (capacity_max_sessions > YB_BOARD_MAX_SESSIONS) capacity_max_sessions = YB_BOARD_MAX_SESSIONS;
     int capacity_max_pending = capacity_max_sessions >= 2 ? 2 : 1;
-    esp_err_t berr = yb_build_auth(auth_req, cfg->device_id, cfg->token, desc ? desc->version : "0.0.0",
-                                   YB_BOARD_MAX_RULES, capacity_max_sessions, capacity_max_pending,
+    esp_err_t berr = yb_build_auth(auth_req, identity_id, cfg->token, desc ? desc->version : "0.0.0",
+                                   YB_BOARD_MAX_ENABLED_RULES, capacity_max_sessions, capacity_max_pending,
                                    frame, frame_cap, &flen);
     if (berr != ESP_OK) {
         esp_tls_conn_destroy(tls);
@@ -1933,7 +1923,8 @@ static void run_connection(conn_result_t *res)
             s_rules[i].gen = 0;
             s_rules[i].gen_assigned = false;
             s_rules[i].needs_new_gen = s_rules[i].enabled;
-            s_rules[i].bound_port = 0;
+            s_rules[i].has_published_host = false;
+            s_rules[i].published_host[0] = '\0';
             s_rules[i].last_code[0] = '\0';
             if (s_rules[i].enabled) s_rules[i].sync_state = RS_PENDING;
         }
@@ -1943,7 +1934,7 @@ static void run_connection(conn_result_t *res)
     s_state = TS_SYNCING;
     ESP_LOGI(TAG, "control authenticated: controlId=%s maxRules=%d maxSessions=%d",
              auth_ok.control_id, auth_ok.limits.max_rules, auth_ok.limits.max_sessions);
-    syslog_add(ESP_LOG_INFO, "tunnel", "control_established", "OK", "", "", -1, cfg->device_id);
+    syslog_add(ESP_LOG_INFO, "tunnel", "control_established", "OK", "", "", -1, identity_id);
 
     /* ---- online loop ---- */
     uint32_t pending_rev = 0, pending_req_id = 0;
@@ -1991,7 +1982,7 @@ static void run_connection(conn_result_t *res)
                 unlock();
                 ESP_LOGW(TAG, "system time expired; rejecting new OPEN, keeping control link");
                 syslog_add(ESP_LOG_WARN, "tunnel", "time_unsynced", YB_CODE_TIME_UNSYNCED,
-                           "", "", -1, cfg->device_id);
+                           "", "", -1, identity_id);
             }
         } else if (time_unsynced) {
             time_unsynced = false;
@@ -2076,12 +2067,12 @@ static void run_connection(conn_result_t *res)
         /* heartbeat */
         if (now - last_pong_ms >= HEARTBEAT_DEAD_MS) {
             strlcpy(code, YB_CODE_IO_ERROR, sizeof(code));
-            ESP_LOGE(TAG, "control heartbeat dead (>45 s)");
+            ESP_LOGE(TAG, "control heartbeat dead (>=90 s)");
             break;
         }
         if (!suspect && now - last_pong_ms >= HEARTBEAT_SUSPECT_MS) {
             suspect = true;
-            ESP_LOGW(TAG, "control heartbeat suspect (no PONG for 30 s)");
+            ESP_LOGW(TAG, "control heartbeat suspect (no PONG for 60 s)");
         }
         if (suspect && now - last_pong_ms < HEARTBEAT_SUSPECT_MS) {
             suspect = false;
@@ -2192,7 +2183,8 @@ static void run_connection(conn_result_t *res)
                     rule_rt_t *rt = find_rule_locked(rd.rule_id);
                     if (rt && rt->used && rt->gen == rd.gen && rt->enabled) {
                         rt->sync_state = RS_REJECTED;
-                        rt->bound_port = 0;
+                        rt->has_published_host = false;
+                        rt->published_host[0] = '\0';
                         strlcpy(rt->last_code, rd.code, sizeof(rt->last_code));
                         strlcpy(rt->last_error, rd.code, sizeof(rt->last_error));
                         rt->last_error_time = system_time_now();
@@ -2300,9 +2292,8 @@ static bool handle_open_frame(esp_tls_t *tls, const yb_header_t *hdr, const char
             strlcpy(err_code, YB_CODE_STALE_RULE, sizeof(err_code));
         } else if (rt->gen != op.gen) {
             strlcpy(err_code, YB_CODE_STALE_RULE, sizeof(err_code));
-        } else if (!ip_in_any_source(op.peer_ip, rt)) {
-            strlcpy(err_code, YB_CODE_ACL_DENIED, sizeof(err_code));
         }
+        /* Domain mode: visitor source IP is not filtered on the device. */
     }
     if (!err_code[0]) {
         if (suspect) {
@@ -2357,7 +2348,7 @@ static bool handle_open_frame(esp_tls_t *tls, const yb_header_t *hdr, const char
         s->target_port = rt->target_port;
         s->connect_timeout_ms = rt->connect_timeout_ms;
         strlcpy(s->server_ip, s_node_ip, sizeof(s->server_ip));
-        s->server_port = s_cfg.port;
+        s->server_port = YB_TUNNEL_SERVER_PORT;
         strlcpy(s->tls_name, s_cfg.tls_name, sizeof(s->tls_name));
         strlcpy(s->wifi_prefix, s_cfg.wifi_prefix, sizeof(s->wifi_prefix));
         s->extra_count = s_cfg.extra_count;
@@ -2410,15 +2401,24 @@ static void apply_rule_result(const yb_rule_result_t *rr)
         if (rt->gen != it->gen || !rt->enabled || rt->needs_new_gen || !rt->gen_assigned) {
             continue; /* stale snapshot result for changed/disabled rule */
         }
-        if (strcmp(it->code, YB_CODE_OK) == 0) {
+        bool prefix_ok = true;
+        if (rt->subdomain[0] && it->has_public_host) {
+            size_t sn = strlen(rt->subdomain);
+            if (strncmp(it->public_host, rt->subdomain, sn) != 0 || it->public_host[sn] != '.') {
+                prefix_ok = false;
+            }
+        }
+        if (strcmp(it->code, YB_CODE_OK) == 0 && it->has_public_host && prefix_ok) {
             rt->sync_state = RS_ACTIVE;
-            rt->bound_port = it->bound_port;
+            rt->has_published_host = true;
+            strlcpy(rt->published_host, it->public_host, sizeof(rt->published_host));
             strlcpy(rt->last_code, it->code, sizeof(rt->last_code));
         } else {
             rt->sync_state = RS_REJECTED;
-            rt->bound_port = 0;
-            strlcpy(rt->last_code, it->code, sizeof(rt->last_code));
-            strlcpy(rt->last_error, it->code, sizeof(rt->last_error));
+            rt->has_published_host = false;
+            rt->published_host[0] = '\0';
+            strlcpy(rt->last_code, prefix_ok ? it->code : "PROTOCOL_ERROR", sizeof(rt->last_code));
+            strlcpy(rt->last_error, prefix_ok ? it->code : "PROTOCOL_ERROR", sizeof(rt->last_error));
             rt->last_error_time = system_time_now();
         }
     }
@@ -2426,6 +2426,28 @@ static void apply_rule_result(const yb_rule_result_t *rr)
     if (s_state == TS_SYNCING && s_limits.valid) s_state = TS_ONLINE;
     s_connected = true;
     unlock();
+}
+
+bool tunnel_client_is_published_host(const char *host)
+{
+    if (!host || !host[0] || !s_lock || !s_client_ready) return false;
+    char want[160];
+    strlcpy(want, host, sizeof(want));
+    size_t n = strlen(want);
+    if (n > 4 && strcasecmp(want + n - 4, ":443") == 0) want[n - 4] = '\0';
+    if (!want[0]) return false;
+    lock();
+    bool found = false;
+    for (int i = 0; i < YB_BOARD_MAX_RULES; i++) {
+        if (s_rules[i].used && s_rules[i].enabled &&
+            s_rules[i].sync_state == RS_ACTIVE && s_rules[i].has_published_host &&
+            strcasecmp(s_rules[i].published_host, want) == 0) {
+            found = true;
+            break;
+        }
+    }
+    unlock();
+    return found;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -2453,8 +2475,17 @@ static void tunnel_task(void *arg)
         bool rules_changed = false, enabled_now = false, review_now = false;
         s_config_dirty = false;
         bool server_changed = reload_config(&rules_changed, &enabled_now, &review_now);
-        (void)server_changed;
         (void)rules_changed;
+        if (server_changed) {
+            /* New endpoint/credential/quota settings must re-arm a connection
+             * that stopped after a permanent error (for example AUTH_FAILED)
+             * and reset the retry backoff. */
+            s_auto_retry = true;
+            s_backoff_idx = 0;
+            s_retry_at_ms = 0;
+            s_busy_start_ms = 0;
+            s_have_last_code_tls_verify = false;
+        }
 
         if (s_manual_reconnect) {
             /* Conflated single wake-up: repeated clicks during backoff/online
@@ -2494,7 +2525,8 @@ static void tunnel_task(void *arg)
                     else s_rules[i].sync_state = RS_PAUSED;
                     s_rules[i].gen_assigned = false;
                     s_rules[i].needs_new_gen = true;
-                    s_rules[i].bound_port = 0;
+                    s_rules[i].has_published_host = false;
+                    s_rules[i].published_host[0] = '\0';
                 }
             }
             unlock();
@@ -3034,6 +3066,9 @@ cJSON *tunnel_client_status_json(void)
     cJSON_AddNumberToObject(o, "activeRules", active_rules);
     cJSON_AddNumberToObject(o, "activeSessions", active_sessions);
     cJSON_AddNumberToObject(o, "pendingSessions", pending_sessions);
+    char device_id[17] = {0};
+    if (config_store_tunnel_id(device_id) == ESP_OK) cJSON_AddStringToObject(o, "deviceId", device_id);
+    else cJSON_AddNullToObject(o, "deviceId");
     if (limits_valid) {
         cJSON *lim = cJSON_CreateObject();
         build_limits_json(&limits, lim);
@@ -3220,29 +3255,18 @@ static const char *target_state_name(int st)
 static void enrich_rule_json(cJSON *out, const cJSON *rule, const rule_rt_t *rt,
                              const cfg_cache_t *cfg, bool have_rt)
 {
-    const cJSON *tun_host = NULL;
-    (void)tun_host;
-    const char *eff_host = "";
-    const cJSON *ph = cJSON_GetObjectItemCaseSensitive(rule, "publicHost");
-    if (ph && cJSON_IsString(ph) && ph->valuestring[0]) eff_host = ph->valuestring;
-    else eff_host = cfg->host;
-    int remote_port = 0;
-    const cJSON *rp = cJSON_GetObjectItemCaseSensitive(rule, "remotePort");
-    if (rp && cJSON_IsNumber(rp)) remote_port = (int)rp->valuedouble;
-    const cJSON *pp = cJSON_GetObjectItemCaseSensitive(rule, "publicPort");
-    int eff_port = remote_port;
-    if (pp && cJSON_IsNumber(pp)) eff_port = (int)pp->valuedouble;
-
-    cJSON_AddStringToObject(out, "effectivePublicHost", eff_host);
-    cJSON_AddNumberToObject(out, "effectivePublicPort", eff_port);
+    (void)cfg;
+    char published[254] = {0};
+    bool has_published = false;
+    cJSON *https_addr = NULL;
     if (have_rt) {
         lock();
         const char *ss = sync_state_name(rt->sync_state);
         if (!rt->enabled) ss = "disabled";
         else if (!cfg->enabled) ss = "paused";
         cJSON_AddStringToObject(out, "syncState", ss);
-        if (rt->bound_port > 0) cJSON_AddNumberToObject(out, "boundPort", rt->bound_port);
-        else cJSON_AddNullToObject(out, "boundPort");
+        has_published = rt->has_published_host;
+        if (has_published) strlcpy(published, rt->published_host, sizeof(published));
         cJSON_AddStringToObject(out, "targetState", target_state_name(rt->target_state));
         add_iso_or_null(out, "targetCheckedAt", rt->target_checked_wall);
         if (rt->last_code[0]) cJSON_AddStringToObject(out, "lastCode", rt->last_code);
@@ -3250,14 +3274,24 @@ static void enrich_rule_json(cJSON *out, const cJSON *rule, const rule_rt_t *rt,
         cJSON_AddNumberToObject(out, "gen", rt->gen);
         unlock();
     } else {
-        cJSON_AddStringToObject(out, "syncState", cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(rule, "enabled"))
+        const cJSON *en = cJSON_GetObjectItemCaseSensitive(rule, "enabled");
+        cJSON_AddStringToObject(out, "syncState", cJSON_IsTrue(en)
                                                      ? (cfg->enabled ? "offline" : "paused")
                                                      : "disabled");
-        cJSON_AddNullToObject(out, "boundPort");
         cJSON_AddStringToObject(out, "targetState", "unknown");
         cJSON_AddNullToObject(out, "targetCheckedAt");
         cJSON_AddNullToObject(out, "lastCode");
     }
+    cJSON_AddStringToObject(out, "effectivePublicHost", has_published ? published : "");
+    if (has_published) {
+        char url[280];
+        snprintf(url, sizeof(url), "https://%s", published);
+        https_addr = cJSON_CreateString(url);
+    }
+    cJSON_AddItemToObject(out, "httpsAddress", https_addr ? https_addr : cJSON_CreateNull());
+    /* Full public host is only exposed after a successful Go RULE_RESULT. */
+    if (has_published) cJSON_AddStringToObject(out, "publishedHost", published);
+    else cJSON_AddNullToObject(out, "publishedHost");
 }
 
 cJSON *tunnel_client_rules_view(void)
@@ -3345,6 +3379,8 @@ bool tunnel_client_rule_retry(const char *id, char *code, size_t code_sz,
     }
     rt->needs_new_gen = true;
     rt->sync_state = RS_PENDING;
+    rt->has_published_host = false;
+    rt->published_host[0] = '\0';
     rt->last_code[0] = '\0';
     unlock();
     s_config_dirty = true;
@@ -3379,6 +3415,10 @@ cJSON *tunnel_client_probe_server(const char *host, int port, const char *tls_na
                                   char *code, size_t code_sz,
                                   char *msg, size_t msg_sz)
 {
+    (void)host;
+    (void)port;
+    (void)tls_name;
+    (void)device_id;
     if (ok) *ok = false;
     if (code && code_sz) code[0] = '\0';
     if (msg && msg_sz) msg[0] = '\0';
@@ -3393,11 +3433,19 @@ cJSON *tunnel_client_probe_server(const char *host, int port, const char *tls_na
         cJSON_AddStringToObject(res, "code", "LOW_RESOURCE");
         return res;
     }
-    /* Keep the probe consistent with the runtime connection path: an empty
-     * tlsServerName defaults to the configured host (SNI + certificate name). */
-    if ((!tls_name || !tls_name[0]) && host && host[0]) {
-        tls_name = host;
+    /* Probe shares the fixed endpoint and firmware device id with runtime. */
+    host = YB_TUNNEL_SERVER_HOST;
+    port = (int)YB_TUNNEL_SERVER_PORT;
+    tls_name = YB_TUNNEL_SERVER_TLS_NAME;
+    char identity_id[17] = {0};
+    if (config_store_tunnel_id(identity_id) != ESP_OK) {
+        if (code && code_sz) strlcpy(code, "IDENTITY_UNAVAILABLE", code_sz);
+        if (msg && msg_sz) strlcpy(msg, "设备身份读取失败", msg_sz);
+        cJSON_AddBoolToObject(res, "ok", false);
+        cJSON_AddStringToObject(res, "code", "IDENTITY_UNAVAILABLE");
+        return res;
     }
+    device_id = identity_id;
 
     /* DNS */
     char addrs[DNS_MAX_ADDRS][16];
@@ -3477,7 +3525,7 @@ cJSON *tunnel_client_probe_server(const char *host, int port, const char *tls_na
     if (cap_sessions > YB_BOARD_MAX_SESSIONS) cap_sessions = YB_BOARD_MAX_SESSIONS;
     int cap_pending = cap_sessions >= 2 ? 2 : 1;
     if (yb_build_probe(req, device_id, token, desc ? desc->version : "0.0.0",
-                       YB_BOARD_MAX_RULES, cap_sessions, cap_pending,
+                       YB_BOARD_MAX_ENABLED_RULES, cap_sessions, cap_pending,
                        frame, frame_cap, &flen) != ESP_OK) {
         free(frame);
         esp_tls_conn_destroy(tls);

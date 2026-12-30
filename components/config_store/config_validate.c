@@ -458,18 +458,39 @@ static void set_err(char *field, size_t fsz, char *msg, size_t msz,
     if (code && csz) strlcpy(code, c, csz);
 }
 
+bool config_validate_subdomain(const char *s)
+{
+    if (!s || s[0] == '\0') return true;
+    return yb_valid_subdomain_label(s);
+}
+
+bool config_validate_tls_name(const char *s)
+{
+    if (!s || s[0] == '\0') return true;
+    return yb_valid_tls_name(s);
+}
+
 void config_normalize_tunnel(cJSON *tunnel)
 {
     if (!tunnel || !cJSON_IsObject(tunnel)) return;
     if (!cJSON_GetObjectItemCaseSensitive(tunnel, "enabled"))
         cJSON_AddBoolToObject(tunnel, "enabled", false);
-    if (!cJSON_GetObjectItemCaseSensitive(tunnel, "host"))
-        cJSON_AddStringToObject(tunnel, "host", "");
-    if (!cJSON_GetObjectItemCaseSensitive(tunnel, "port"))
-        cJSON_AddNumberToObject(tunnel, "port", 7443);
-    if (!cJSON_GetObjectItemCaseSensitive(tunnel, "tlsServerName"))
-        cJSON_AddStringToObject(tunnel, "tlsServerName", "");
-    if (!cJSON_GetObjectItemCaseSensitive(tunnel, "deviceId"))
+    /* Access endpoint is fixed; normalize/override legacy fields. */
+    if (cJSON_GetObjectItemCaseSensitive(tunnel, "host"))
+        cJSON_ReplaceItemInObjectCaseSensitive(tunnel, "host", cJSON_CreateString(YB_TUNNEL_SERVER_HOST));
+    else
+        cJSON_AddStringToObject(tunnel, "host", YB_TUNNEL_SERVER_HOST);
+    if (cJSON_GetObjectItemCaseSensitive(tunnel, "port"))
+        cJSON_ReplaceItemInObjectCaseSensitive(tunnel, "port", cJSON_CreateNumber(YB_TUNNEL_SERVER_PORT));
+    else
+        cJSON_AddNumberToObject(tunnel, "port", YB_TUNNEL_SERVER_PORT);
+    if (cJSON_GetObjectItemCaseSensitive(tunnel, "tlsServerName"))
+        cJSON_ReplaceItemInObjectCaseSensitive(tunnel, "tlsServerName", cJSON_CreateString(YB_TUNNEL_SERVER_TLS_NAME));
+    else
+        cJSON_AddStringToObject(tunnel, "tlsServerName", YB_TUNNEL_SERVER_TLS_NAME);
+    if (cJSON_GetObjectItemCaseSensitive(tunnel, "deviceId"))
+        cJSON_ReplaceItemInObjectCaseSensitive(tunnel, "deviceId", cJSON_CreateString(""));
+    else
         cJSON_AddStringToObject(tunnel, "deviceId", "");
     if (!cJSON_GetObjectItemCaseSensitive(tunnel, "maxSessions"))
         cJSON_AddNumberToObject(tunnel, "maxSessions", YB_BOARD_MAX_SESSIONS);
@@ -528,15 +549,9 @@ bool config_validate_tunnel_server(const cJSON *tunnel, char *code, size_t code_
                 "host", "服务器主机名或 IPv4 无效", "VALIDATION_FAILED");
         return false;
     }
-    if (host[0] == '\0') {
-        if (enabled) {
-            set_err(field, field_sz, msg, msg_sz, code, code_sz,
-                    "host", "启用前请填写服务器地址", "VALIDATION_FAILED");
-            return false;
-        }
-    } else if (!config_validate_host_or_ipv4(host)) {
+    if (strcmp(host, YB_TUNNEL_SERVER_HOST) != 0) {
         set_err(field, field_sz, msg, msg_sz, code, code_sz,
-                "host", "服务器主机名或 IPv4 无效", "VALIDATION_FAILED");
+                "host", "接入地址固定为 link.pubapp.dev，不可修改", "VALIDATION_FAILED");
         return false;
     }
     long long port = 0;
@@ -545,40 +560,29 @@ bool config_validate_tunnel_server(const cJSON *tunnel, char *code, size_t code_
                 "port", "接入端口需为 1～65535", "VALIDATION_FAILED");
         return false;
     }
+    if (port != (long long)YB_TUNNEL_SERVER_PORT) {
+        set_err(field, field_sz, msg, msg_sz, code, code_sz,
+                "port", "接入端口固定为 7443，不可修改", "VALIDATION_FAILED");
+        return false;
+    }
     const char *tls_name = get_str(tunnel, "tlsServerName", &present);
     if (!present || !tls_name) {
         set_err(field, field_sz, msg, msg_sz, code, code_sz,
                 "tlsServerName", "TLS 域名无效", "VALIDATION_FAILED");
         return false;
     }
-    if (tls_name[0] != '\0') {
-        if (!config_validate_hostname(tls_name)) {
-            set_err(field, field_sz, msg, msg_sz, code, code_sz,
-                    "tlsServerName", "TLS 域名需为 DNS 主机名", "VALIDATION_FAILED");
-            return false;
-        }
-    } else if (host[0] && config_host_is_ipv4(host)) {
+    if (strcmp(tls_name, YB_TUNNEL_SERVER_TLS_NAME) != 0) {
         set_err(field, field_sz, msg, msg_sz, code, code_sz,
-                "tlsServerName", "使用 IP 接入时必须填写证书 DNS 名", "VALIDATION_FAILED");
+                "tlsServerName", "TLS 证书校验名固定为 link.pubapp.dev，不可修改", "VALIDATION_FAILED");
         return false;
     }
     const char *devid = get_str(tunnel, "deviceId", &present);
-    if (!present || !devid) {
+    if (!present || !devid || devid[0] != '\0') {
         set_err(field, field_sz, msg, msg_sz, code, code_sz,
-                "deviceId", "设备 ID 无效", "VALIDATION_FAILED");
+                "deviceId", "设备 ID 由固件自动生成，不可手填", "VALIDATION_FAILED");
         return false;
     }
-    if (devid[0] == '\0') {
-        if (enabled) {
-            set_err(field, field_sz, msg, msg_sz, code, code_sz,
-                    "deviceId", "启用前请填写设备 ID", "VALIDATION_FAILED");
-            return false;
-        }
-    } else if (!yb_valid_id(devid)) {
-        set_err(field, field_sz, msg, msg_sz, code, code_sz,
-                "deviceId", "设备 ID 需符合小写字母、数字、_、-，1～32 字符", "VALIDATION_FAILED");
-        return false;
-    }
+    (void)enabled;
     long long max_sessions = 0;
     if (!get_int(tunnel, "maxSessions", 1, YB_BOARD_MAX_SESSIONS, &max_sessions)) {
         set_err(field, field_sz, msg, msg_sz, code, code_sz,
@@ -605,7 +609,16 @@ bool config_validate_tunnel_server(const cJSON *tunnel, char *code, size_t code_
             return false;
         }
         int prefix = cidr_prefix(it->valuestring);
-        if (prefix < 1 || !config_ipv4_private(it->valuestring)) {
+        char net_ip[20];
+        const char *slash = strchr(it->valuestring, '/');
+        if (!slash || prefix < 1 || (size_t)(slash - it->valuestring) >= sizeof(net_ip)) {
+            set_err(field, field_sz, msg, msg_sz, code, code_sz,
+                    "extraTargetCidrs", "额外授权网段必须为私网 IPv4 网段", "VALIDATION_FAILED");
+            return false;
+        }
+        memcpy(net_ip, it->valuestring, (size_t)(slash - it->valuestring));
+        net_ip[slash - it->valuestring] = '\0';
+        if (!config_ipv4_private(net_ip)) {
             set_err(field, field_sz, msg, msg_sz, code, code_sz,
                     "extraTargetCidrs", "额外授权网段必须为私网 IPv4 网段", "VALIDATION_FAILED");
             return false;
@@ -648,6 +661,48 @@ bool config_validate_tunnel_server(const cJSON *tunnel, char *code, size_t code_
 /* Rules                                                                     */
 /* ------------------------------------------------------------------------- */
 
+static void normalize_subdomain_in_place(cJSON *rule)
+{
+    cJSON *sub = cJSON_GetObjectItemCaseSensitive(rule, "subdomain");
+    if (!sub) return;
+    if (!cJSON_IsString(sub) || !sub->valuestring) return;
+    const char *src = sub->valuestring;
+    char buf[256];
+    size_t n = strlen(src);
+    if (n >= sizeof(buf)) return;
+    while (*src == ' ' || *src == '\t' || *src == '\r' || *src == '\n') src++;
+    n = strlen(src);
+    while (n > 0 && (src[n - 1] == ' ' || src[n - 1] == '\t' || src[n - 1] == '\r' || src[n - 1] == '\n')) n--;
+    if (n >= sizeof(buf)) return;
+    memcpy(buf, src, n);
+    buf[n] = '\0';
+    for (size_t i = 0; i < n; i++) {
+        if (buf[i] >= 'A' && buf[i] <= 'Z') buf[i] = (char)(buf[i] - 'A' + 'a');
+    }
+    cJSON_ReplaceItemInObjectCaseSensitive(rule, "subdomain", cJSON_CreateString(buf));
+}
+
+static void normalize_tls_name_in_place(cJSON *rule)
+{
+    cJSON *tn = cJSON_GetObjectItemCaseSensitive(rule, "tlsName");
+    if (!tn) return;
+    if (!cJSON_IsString(tn) || !tn->valuestring) return;
+    const char *src = tn->valuestring;
+    char buf[260];
+    size_t n = strlen(src);
+    if (n >= sizeof(buf)) return;
+    while (*src == ' ' || *src == '\t' || *src == '\r' || *src == '\n') src++;
+    n = strlen(src);
+    while (n > 0 && (src[n - 1] == ' ' || src[n - 1] == '\t' || src[n - 1] == '\r' || src[n - 1] == '\n')) n--;
+    if (n >= sizeof(buf)) return;
+    memcpy(buf, src, n);
+    buf[n] = '\0';
+    for (size_t i = 0; i < n; i++) {
+        if (buf[i] >= 'A' && buf[i] <= 'Z') buf[i] = (char)(buf[i] - 'A' + 'a');
+    }
+    cJSON_ReplaceItemInObjectCaseSensitive(rule, "tlsName", cJSON_CreateString(buf));
+}
+
 void config_normalize_rule(cJSON *rule, int device_max_sessions)
 {
     if (!rule || !cJSON_IsObject(rule)) return;
@@ -655,10 +710,27 @@ void config_normalize_rule(cJSON *rule, int device_max_sessions)
     const cJSON *st = cJSON_GetObjectItemCaseSensitive(rule, "serviceType");
     const char *svc = (st && cJSON_IsString(st)) ? st->valuestring : "tcp";
     if (!st) cJSON_AddStringToObject(rule, "serviceType", "tcp");
+    const cJSON *name_j = cJSON_GetObjectItemCaseSensitive(rule, "name");
+    if (!name_j || (cJSON_IsString(name_j) && name_j->valuestring[0] == '\0')) {
+        const cJSON *id_j = cJSON_GetObjectItemCaseSensitive(rule, "id");
+        const char *rid = (id_j && cJSON_IsString(id_j)) ? id_j->valuestring : "rule";
+        char auto_name[64];
+        snprintf(auto_name, sizeof(auto_name), "规则 %s", rid);
+        if (!name_j) cJSON_AddStringToObject(rule, "name", auto_name);
+        else cJSON_ReplaceItemInObjectCaseSensitive(rule, "name", cJSON_CreateString(auto_name));
+    }
+    const cJSON *tp_j = cJSON_GetObjectItemCaseSensitive(rule, "targetPort");
+    if ((!tp_j || !cJSON_IsNumber(tp_j)) && strcmp(svc, "http") == 0) {
+        cJSON_AddNumberToObject(rule, "targetPort", 80);
+    } else if ((!tp_j || !cJSON_IsNumber(tp_j)) && strcmp(svc, "https") == 0) {
+        cJSON_AddNumberToObject(rule, "targetPort", 443);
+    }
     if (!cJSON_GetObjectItemCaseSensitive(rule, "enabled"))
         cJSON_AddBoolToObject(rule, "enabled", false);
-    if (!cJSON_GetObjectItemCaseSensitive(rule, "allowedSources"))
-        cJSON_AddItemToObject(rule, "allowedSources", cJSON_CreateArray());
+    if (!cJSON_GetObjectItemCaseSensitive(rule, "subdomain"))
+        cJSON_AddStringToObject(rule, "subdomain", "");
+    normalize_subdomain_in_place(rule);
+    normalize_tls_name_in_place(rule);
     if (!cJSON_GetObjectItemCaseSensitive(rule, "maxSessions")) {
         int def = device_max_sessions < 2 ? device_max_sessions : 2;
         cJSON_AddNumberToObject(rule, "maxSessions", def);
@@ -669,25 +741,6 @@ void config_normalize_rule(cJSON *rule, int device_max_sessions)
         cJSON_AddNumberToObject(rule, "idleTimeoutSec", strcmp(svc, "tcp") == 0 ? 300 : 60);
     if (!cJSON_GetObjectItemCaseSensitive(rule, "bandwidthKbps"))
         cJSON_AddNumberToObject(rule, "bandwidthKbps", 0);
-
-    cJSON *src = cJSON_GetObjectItemCaseSensitive(rule, "allowedSources");
-    if (src && cJSON_IsArray(src)) {
-        cJSON *norm = cJSON_CreateArray();
-        if (!norm) return;
-        for (cJSON *it = src->child; it; it = it->next) {
-            if (cJSON_IsString(it) && it->valuestring) {
-                char buf[20];
-                if (config_normalize_cidr(it->valuestring, buf)) {
-                    cJSON_AddItemToArray(norm, cJSON_CreateString(buf));
-                    continue;
-                }
-                cJSON_AddItemToArray(norm, cJSON_CreateString(it->valuestring));
-            } else {
-                cJSON_AddItemToArray(norm, cJSON_CreateNull());
-            }
-        }
-        cJSON_ReplaceItemInObjectCaseSensitive(rule, "allowedSources", norm);
-    }
 }
 
 bool config_validate_rule(const cJSON *rule, int device_max_sessions,
@@ -698,12 +751,12 @@ bool config_validate_rule(const cJSON *rule, int device_max_sessions,
     if (field && field_sz) field[0] = '\0';
     if (msg && msg_sz) msg[0] = '\0';
     static const char *const fields[] = {
-        "id", "name", "serviceType", "publicHost", "publicPort", "enabled",
-        "targetHost", "targetPort", "remotePort", "allowedSources", "maxSessions",
+        "id", "name", "serviceType", "subdomain", "tlsName", "enabled",
+        "targetHost", "targetPort", "maxSessions",
         "connectTimeoutMs", "idleTimeoutSec", "bandwidthKbps",
     };
     char bad[32] = {0};
-    if (!only_fields(rule, fields, 14, bad, sizeof(bad))) {
+    if (!only_fields(rule, fields, 12, bad, sizeof(bad))) {
         set_err(field, field_sz, msg, msg_sz, code, code_sz,
                 bad[0] ? bad : "rule", "规则包含未知字段", "VALIDATION_FAILED");
         return false;
@@ -728,20 +781,20 @@ bool config_validate_rule(const cJSON *rule, int device_max_sessions,
         return false;
     }
     bool present = false;
-    const char *pub_host = get_str(rule, "publicHost", &present);
+    const char *sub = get_str(rule, "subdomain", &present);
     if (present) {
-        if (!pub_host || pub_host[0] == '\0' || strlen(pub_host) > 253 ||
-            !config_validate_host_or_ipv4(pub_host)) {
+        if (!sub || !config_validate_subdomain(sub)) {
             set_err(field, field_sz, msg, msg_sz, code, code_sz,
-                    "publicHost", "公网访问域名或 IPv4 无效", "VALIDATION_FAILED");
+                    "subdomain", "子域名前缀需为 1～63 位小写字母、数字或连字符，且首尾为字母或数字", "DOMAIN_INVALID");
             return false;
         }
     }
-    if (cJSON_GetObjectItemCaseSensitive(rule, "publicPort")) {
-        long long pp = 0;
-        if (!get_int(rule, "publicPort", 1, 65535, &pp)) {
+    const char *tls_name = get_str(rule, "tlsName", &present);
+    if (present) {
+        if (!tls_name || !config_validate_tls_name(tls_name) ||
+            (strcmp(svc, "https") != 0 && tls_name[0] != '\0')) {
             set_err(field, field_sz, msg, msg_sz, code, code_sz,
-                    "publicPort", "公网端口需为 1～65535", "VALIDATION_FAILED");
+                    "tlsName", "证书校验名需为小写域名或 IPv4，且仅用于 HTTPS 回源", "VALIDATION_FAILED");
             return false;
         }
     }
@@ -762,49 +815,6 @@ bool config_validate_rule(const cJSON *rule, int device_max_sessions,
     if (!get_int(rule, "targetPort", 1, 65535, &v)) {
         set_err(field, field_sz, msg, msg_sz, code, code_sz,
                 "targetPort", "目标端口需为 1～65535", "VALIDATION_FAILED");
-        return false;
-    }
-    if (!get_int(rule, "remotePort", 1024, 65535, &v)) {
-        set_err(field, field_sz, msg, msg_sz, code, code_sz,
-                "remotePort", "公网监听端口需为 1024～65535", "VALIDATION_FAILED");
-        return false;
-    }
-    const cJSON *sources = cJSON_GetObjectItemCaseSensitive(rule, "allowedSources");
-    if (!sources || !cJSON_IsArray(sources)) {
-        set_err(field, field_sz, msg, msg_sz, code, code_sz,
-                "allowedSources", "来源 ACL 需为数组", "VALIDATION_FAILED");
-        return false;
-    }
-    int n = cJSON_GetArraySize(sources);
-    if (n > 8) {
-        set_err(field, field_sz, msg, msg_sz, code, code_sz,
-                "allowedSources", "来源 ACL 最多 8 段", "VALIDATION_FAILED");
-        return false;
-    }
-    int si = 0;
-    for (const cJSON *s = sources->child; s; s = s->next, si++) {
-        if (!cJSON_IsString(s) || !s->valuestring || !yb_valid_cidr_v4(s->valuestring)) {
-            set_err(field, field_sz, msg, msg_sz, code, code_sz,
-                    "allowedSources", "来源 ACL 必须为规范 IPv4 CIDR", "VALIDATION_FAILED");
-            return false;
-        }
-        int prefix = cidr_prefix(s->valuestring);
-        if (prefix < 1) {
-            set_err(field, field_sz, msg, msg_sz, code, code_sz,
-                    "allowedSources", "来源 ACL 不允许 /0", "VALIDATION_FAILED");
-            return false;
-        }
-        for (const cJSON *p = sources->child; p != s; p = p->next) {
-            if (cJSON_IsString(p) && strcmp(p->valuestring, s->valuestring) == 0) {
-                set_err(field, field_sz, msg, msg_sz, code, code_sz,
-                        "allowedSources", "来源 ACL 重复", "VALIDATION_FAILED");
-                return false;
-            }
-        }
-    }
-    if (enabled && n == 0) {
-        set_err(field, field_sz, msg, msg_sz, code, code_sz,
-                "allowedSources", "启用前请填写允许的来源网段", "ACL_REQUIRED");
         return false;
     }
     if (!get_int(rule, "maxSessions", 1, device_max_sessions > 0 ? device_max_sessions : 1, &v)) {
@@ -1241,28 +1251,22 @@ bool config_validate_snapshot(const cJSON *root, char *code, size_t code_sz,
         get_bool(r, "enabled", &enabled, NULL);
         if (enabled) {
             enabled_count++;
-            long long rp = 0;
-            get_int(r, "remotePort", 1024, 65535, &rp);
-            if (rp == tunnel_port) {
-                set_err(field, field_sz, msg, msg_sz, code, code_sz,
-                        "remotePort", "公网端口不能与接入端口相同", "PORT_DENIED");
-                return false;
-            }
-            long long ms = 1;
-            get_int(tunnel, "maxSessions", 1, YB_BOARD_MAX_SESSIONS, &ms);
-            for (const cJSON *prev = rules->child; prev != r; prev = prev->next) {
-                bool pe = false;
-                get_bool(prev, "enabled", &pe, NULL);
-                long long prp = 0;
-                get_int(prev, "remotePort", 1024, 65535, &prp);
-                if (pe && prp == rp) {
-                    set_err(field, field_sz, msg, msg_sz, code, code_sz,
-                            "remotePort", "启用的规则端口重复", "PORT_IN_USE");
-                    return false;
+            const char *rd = get_str(r, "subdomain");
+            if (rd && rd[0]) {
+                for (const cJSON *prev = rules->child; prev != r; prev = prev->next) {
+                    bool pe = false;
+                    get_bool(prev, "enabled", &pe, NULL);
+                    const char *pd = get_str(prev, "subdomain");
+                    if (pe && pd && strcmp(rd, pd) == 0) {
+                        set_err(field, field_sz, msg, msg_sz, code, code_sz,
+                                "subdomain", "启用的规则子域名重复", "DOMAIN_IN_USE");
+                        return false;
+                    }
                 }
             }
         }
     }
+    (void)tunnel_port;
     if (enabled_count > YB_BOARD_MAX_ENABLED_RULES) {
         set_err(field, field_sz, msg, msg_sz, code, code_sz,
                 "rules", "启用的规则数超过板卡上限", "RULE_LIMIT");

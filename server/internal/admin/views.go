@@ -146,6 +146,14 @@ func controlStateOf(d *policy.Device, ctrl *controlView, now time.Time) string {
 	return "offline"
 }
 
+func deviceControlState(d *policy.Device, ctrl *controlView, bound bool, now time.Time) string {
+	cs := controlStateOf(d, ctrl, now)
+	if d.IsDomain() && cs == "offline" && !bound {
+		return "pending_binding"
+	}
+	return cs
+}
+
 type controlView struct {
 	ControlID string            `json:"-"`
 	TokenHash string            `json:"-"`

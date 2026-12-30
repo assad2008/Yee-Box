@@ -46,6 +46,13 @@ type Result struct {
 	Code string
 }
 
+// Stream is the access-side connection used by the relay. It supports
+// half-close (both *net.TCPConn and in-process pipe endpoints implement it).
+type Stream interface {
+	net.Conn
+	CloseWrite() error
+}
+
 // Config configures one relay run.
 type Config struct {
 	IdleTimeout  time.Duration
@@ -75,7 +82,7 @@ type relay struct {
 	now    func() time.Time
 	ctx    context.Context
 	cancel context.CancelFunc
-	pub    *net.TCPConn
+	pub    Stream
 	data   *tls.Conn
 
 	writeMu         sync.Mutex // serialises all data TLS writes
@@ -103,7 +110,7 @@ func isTimeout(err error) bool {
 // Run relays bytes between the public TCP connection and the paired data TLS
 // connection until normal completion, failure, or context cancellation. It
 // always closes both connections before returning.
-func Run(ctx context.Context, pub *net.TCPConn, data *tls.Conn, cfg Config) Result {
+func Run(ctx context.Context, pub Stream, data *tls.Conn, cfg Config) Result {
 	if cfg.WriteTimeout <= 0 {
 		cfg.WriteTimeout = DefaultWriteTimeout
 	}
@@ -206,7 +213,15 @@ func (r *relay) finish(code string, o finishOpts) {
 			r.writeMu.Unlock()
 		}
 	}
-	r.pub.Close()
+	if o.normal {
+		if gc, ok := r.pub.(interface{ CloseGraceful() error }); ok {
+			_ = gc.CloseGraceful()
+		} else {
+			_ = r.pub.Close()
+		}
+	} else {
+		_ = r.pub.Close()
+	}
 	// Never let TLS close_notify block on a dead or timed-out peer.
 	r.data.SetDeadline(time.Now())
 	r.data.Close()

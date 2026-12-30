@@ -71,6 +71,7 @@ func sanitizePolicyExport(p *policy.Policy) *policy.Policy {
 		cp.Devices[i].TokenSlots = []policy.TokenSlot{}
 		cp.Devices[i].Enabled = false
 		cp.Devices[i].RegisteredOnly = true
+		cp.Devices[i].Owner = ""
 	}
 	return cp
 }

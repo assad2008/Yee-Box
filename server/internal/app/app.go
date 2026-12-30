@@ -5,11 +5,14 @@ package app
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,6 +31,9 @@ type Options struct {
 	// ListenAddr overrides cfg.Listen when non-empty (used by tests with
 	// "127.0.0.1:0").
 	ListenAddr string
+	// BusinessListen overrides cfg.BusinessListen when non-empty (tests may use
+	// "127.0.0.1:0"). It is bound in addition to cfg when set.
+	BusinessListen string
 
 	HandshakeTimeout    time.Duration
 	FirstFrameTimeout   time.Duration
@@ -35,6 +41,9 @@ type Options struct {
 	ControlWriteTimeout time.Duration
 	PauseAfter          time.Duration
 	DeadAfter           time.Duration
+	DomainPauseAfter    time.Duration
+	DomainDeadAfter     time.Duration
+	ReportInterval      time.Duration
 	StatsInterval       time.Duration
 	WatchdogInterval    time.Duration
 	HandshakeSlots      int
@@ -70,6 +79,25 @@ type App struct {
 	shuttingDown atomic.Bool
 	engine       atomic.Pointer[policy.Engine]
 
+	domainMu   sync.RWMutex
+	domains    DomainStore
+	memDomains *memoryDomainStore
+
+	pauseMu      sync.RWMutex
+	domainPaused map[string]bool
+
+	ownerMu      sync.RWMutex
+	domainOwners map[string]domainOwner
+
+	routeMu sync.RWMutex
+	routes  map[string]*domainRoute
+
+	businessMu  sync.Mutex
+	businessSrv *http.Server
+	businessLn  net.Listener
+
+	upstreamRoots *x509.CertPool
+
 	reloadMu     sync.Mutex
 	shutdownOnce sync.Once
 }
@@ -92,10 +120,28 @@ func New(cfg *config.Config, opts Options) (*App, error) {
 		opts.DrainPoll = 20 * time.Millisecond
 	}
 	a := &App{
-		opts:  opts,
-		log:   opts.Logger,
-		now:   opts.Now,
-		snaps: make(map[string]*controlSnapshot),
+		opts:         opts,
+		log:          opts.Logger,
+		now:          opts.Now,
+		snaps:        make(map[string]*controlSnapshot),
+		routes:       make(map[string]*domainRoute),
+		domainPaused: make(map[string]bool),
+		domainOwners: make(map[string]domainOwner),
+	}
+	a.memDomains = newMemoryDomainStore()
+	if cfg.UpstreamCAFile != "" {
+		pem, err := os.ReadFile(cfg.UpstreamCAFile)
+		if err != nil {
+			return nil, fmt.Errorf("upstreamCaFile: %w", err)
+		}
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("upstreamCaFile: no valid certificates in %s", cfg.UpstreamCAFile)
+		}
+		a.upstreamRoots = pool
 	}
 	a.cfg.Store(cfg)
 
@@ -121,18 +167,60 @@ func New(cfg *config.Config, opts Options) (*App, error) {
 		WriteTimeout:        opts.ControlWriteTimeout,
 		PauseAfter:          opts.PauseAfter,
 		DeadAfter:           opts.DeadAfter,
+		DomainPauseAfter:    opts.DomainPauseAfter,
+		DomainDeadAfter:     opts.DomainDeadAfter,
+		ReportInterval:      opts.ReportInterval,
 		StatsInterval:       opts.StatsInterval,
 		WatchdogInterval:    opts.WatchdogInterval,
 		HandshakeSlots:      opts.HandshakeSlots,
 		PerIPHandshakeSlots: opts.PerIPHandshakeSlots,
 		Now:                 opts.Now,
+		DomainBind: func(internalID, deviceID string, now time.Time) error {
+			return a.domainRegistry().BindDevice(internalID, deviceID, now)
+		},
+		DomainBindAuthorized: func(internalID, deviceID, tokenHash string, now time.Time) error {
+			reg := a.domainRegistry()
+			if ab, ok := reg.(authorizedDomainBinder); ok {
+				return ab.BindDeviceAuthorized(internalID, deviceID, tokenHash, now)
+			}
+			return reg.BindDevice(internalID, deviceID, now)
+		},
+		DomainBoundID: func(internalID string) (string, bool, error) {
+			b, ok, err := a.domainRegistry().BindingByInternal(internalID)
+			return b.DeviceID, ok, err
+		},
+		DomainDeviceIDTaken: func(deviceID string) (bool, error) {
+			_, ok, err := a.domainRegistry().BindingByDeviceID(deviceID)
+			return ok, err
+		},
+		DomainPersistReports: func(updates map[string]time.Time) error {
+			return a.domainRegistry().UpdateLastReportedBatch(updates)
+		},
+		DomainLastReported: func(internalID string) (time.Time, bool) {
+			b, ok, err := a.domainRegistry().BindingByInternal(internalID)
+			if err != nil || !ok || b.LastReportedAt == "" {
+				return time.Time{}, false
+			}
+			t, err := policy.ParseTime(b.LastReportedAt)
+			if err != nil {
+				return time.Time{}, false
+			}
+			return t, true
+		},
 	})
 	return a, nil
 }
 
-// Start opens the TLS access listener.
+// Start opens the TLS access listener and optional business HTTP listener.
 func (a *App) Start() error {
-	return a.devices.Start()
+	if err := a.devices.Start(); err != nil {
+		return err
+	}
+	if err := a.startBusiness(); err != nil {
+		a.devices.Close()
+		return err
+	}
+	return nil
 }
 
 // Addr returns the bound access listener address.
@@ -263,6 +351,8 @@ func (a *App) shutdown() {
 	a.reloadMu.Lock()
 	a.reloadMu.Unlock()
 
+	// 0. Stop accepting new business HTTP/TCP-proxy requests.
+	a.stopBusiness()
 	// 1. Stop accepting new TLS connections (controls and data BIND stay alive).
 	a.devices.StopAccepting()
 	// 2. Close all business listeners and cancel queued / pending / binding

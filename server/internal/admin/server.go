@@ -125,6 +125,9 @@ func New(deps Deps) (*Server, error) {
 	if tel == nil {
 		tel = telemetry.New(now)
 	}
+	if deps.App != nil && deps.Store != nil && !deps.Store.Ephemeral() {
+		deps.App.SetDomainStore(deps.Store)
+	}
 	s := &Server{
 		db: accounts.db, cfg: deps.Config, app: deps.App, store: deps.Store, audit: auditLog,
 		telemetry: tel, accounts: accounts, sessions: NewSessionStore(now),

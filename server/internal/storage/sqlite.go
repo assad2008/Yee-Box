@@ -15,7 +15,7 @@ import (
 
 func Path(dir string) string { return filepath.Join(dir, "data", "yeebox.db") }
 
-const schema = `
+const schemaV2 = `
 CREATE TABLE IF NOT EXISTS maintenance_results(window TEXT PRIMARY KEY, result TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS policy_versions(version INTEGER PRIMARY KEY, updated TEXT NOT NULL, body BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS policy_head(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL REFERENCES policy_versions(version), ledger BLOB NOT NULL);
@@ -31,7 +31,43 @@ CREATE TABLE IF NOT EXISTS usage(at INTEGER NOT NULL, identity TEXT NOT NULL, gr
 CREATE TABLE IF NOT EXISTS samples(at INTEGER PRIMARY KEY, body BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS notification_state(id INTEGER PRIMARY KEY, body BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS buckets(tier TEXT, at INTEGER, body BLOB NOT NULL, PRIMARY KEY(tier,at)) WITHOUT ROWID;
-PRAGMA user_version=1;
+CREATE TABLE IF NOT EXISTS device_bindings(
+  internal_id TEXT PRIMARY KEY,
+  device_id TEXT NOT NULL UNIQUE,
+  bound_at TEXT NOT NULL,
+  last_reported_at TEXT
+);
+CREATE TABLE IF NOT EXISTS rule_domains(
+  label TEXT PRIMARY KEY,
+  internal_id TEXT NOT NULL,
+  rule_id TEXT NOT NULL,
+  is_current INTEGER NOT NULL DEFAULT 0,
+  paused INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS rule_domains_current
+  ON rule_domains(internal_id, rule_id) WHERE is_current=1;
+PRAGMA user_version=2;
+`
+
+const migrationV1ToV2 = `
+CREATE TABLE IF NOT EXISTS device_bindings(
+  internal_id TEXT PRIMARY KEY,
+  device_id TEXT NOT NULL UNIQUE,
+  bound_at TEXT NOT NULL,
+  last_reported_at TEXT
+);
+CREATE TABLE IF NOT EXISTS rule_domains(
+  label TEXT PRIMARY KEY,
+  internal_id TEXT NOT NULL,
+  rule_id TEXT NOT NULL,
+  is_current INTEGER NOT NULL DEFAULT 0,
+  paused INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS rule_domains_current
+  ON rule_domains(internal_id, rule_id) WHERE is_current=1;
+PRAGMA user_version=2;
 `
 
 func Open(dir string) (*sql.DB, error) {
@@ -63,12 +99,16 @@ func Open(dir string) (*sql.DB, error) {
 	}
 	db.SetMaxOpenConns(1)
 	var v int
-	if err = db.QueryRow("PRAGMA user_version").Scan(&v); err == nil && v > 1 {
+	if err = db.QueryRow("PRAGMA user_version").Scan(&v); err == nil && v > 2 {
 		err = fmt.Errorf("unsupported SQLite schema %d", v)
 	}
 	if err == nil && v == 0 {
 		if _, err = db.Exec("PRAGMA journal_mode=WAL"); err == nil {
-			err = Write(db, func(tx *sql.Tx) error { _, e := tx.Exec(schema); return e })
+			err = Write(db, func(tx *sql.Tx) error { _, e := tx.Exec(schemaV2); return e })
+		}
+	} else if err == nil && v == 1 {
+		if _, err = db.Exec("PRAGMA journal_mode=WAL"); err == nil {
+			err = Write(db, func(tx *sql.Tx) error { _, e := tx.Exec(migrationV1ToV2); return e })
 		}
 	}
 	if err != nil {

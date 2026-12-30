@@ -98,6 +98,39 @@ add(
 )
 add("probe", "PROBE", 2, dict(auth, deviceId="box-02"))
 add("probe_ok", "PROBE_OK", 2, {"limits": limits})
+
+# Domain-mode auth/limits vectors (no portRanges/sourceCidrs; 30/90 heartbeat).
+domain_limits = {
+    "maxRules": 16,
+    "maxSessions": 4,
+    "maxPending": 2,
+    "bandwidthKbps": 0,
+    "queueTimeoutMs": 1500,
+    "maxQueued": 4,
+}
+domain_id = "a2b3c4d5e6f7g2h3"
+domain_auth = {
+    "deviceId": domain_id,
+    "deviceToken": TICKET,
+    "firmware": "2.1.0",
+    "capacity": {"maxRules": 16, "maxSessions": 4, "maxPending": 2},
+    "mode": "domain",
+}
+add("auth_domain", "AUTH", 1, domain_auth)
+add(
+    "auth_ok_domain",
+    "AUTH_OK",
+    1,
+    {
+        "controlId": CONTROL_ID,
+        "heartbeatSec": 30,
+        "deadSec": 90,
+        "limits": domain_limits,
+        "mode": "domain",
+    },
+)
+add("probe_domain", "PROBE", 2, dict(domain_auth, deviceId="b2c3d4e5f6g7h2i3"))
+add("probe_ok_domain", "PROBE_OK", 2, {"limits": domain_limits, "mode": "domain"})
 # exact vector from the specification
 valid.append(
     {
@@ -151,6 +184,80 @@ add(
         "rev": 1,
         "results": [
             {"id": "lab-web", "gen": 1, "code": "PORT_IN_USE", "boundPort": None}
+        ],
+    },
+)
+add(
+    "rule_sync_domain",
+    "RULE_SYNC",
+    3,
+    {
+        "rev": 7,
+        "rules": [
+            {
+                "id": "r7k2pm",
+                "gen": 7,
+                "serviceType": "http",
+                "subdomain": "office-web",
+                "maxSessions": 2,
+                "idleTimeoutSec": 60,
+                "bandwidthKbps": 0,
+            },
+            {
+                "id": "nas-https",
+                "gen": 7,
+                "serviceType": "https",
+                "subdomain": "nas",
+                "tlsName": "nas.home.example",
+                "maxSessions": 1,
+                "idleTimeoutSec": 120,
+                "bandwidthKbps": 0,
+            },
+        ],
+    },
+)
+add(
+    "rule_sync_domain_auto",
+    "RULE_SYNC",
+    6,
+    {
+        "rev": 3,
+        "rules": [
+            {
+                "id": "ssh-box",
+                "gen": 3,
+                "serviceType": "tcp",
+                "maxSessions": 1,
+                "idleTimeoutSec": 300,
+                "bandwidthKbps": 0,
+            }
+        ],
+    },
+)
+add(
+    "rule_result_domain",
+    "RULE_RESULT",
+    3,
+    {
+        "rev": 7,
+        "results": [
+            {
+                "id": "r7k2pm",
+                "gen": 7,
+                "code": "OK",
+                "publicHost": "office-web.link.pubapp.dev",
+            }
+        ],
+    },
+)
+add(
+    "rule_result_domain_rejected",
+    "RULE_RESULT",
+    3,
+    {
+        "rev": 7,
+        "results": [
+            {"id": "r7k2pm", "gen": 7, "code": "DOMAIN_IN_USE", "publicHost": None}
         ],
     },
 )
@@ -305,6 +412,71 @@ inv(
     "control_bad_request_id",
     frame(0x05, 0, b"{}"),
     "REQUEST_ID",
+)
+inv(
+    "domain_rule_mixed_fields",
+    frame(
+        0x10,
+        3,
+        b'{"rev":1,"rules":[{"id":"r1","gen":1,"serviceType":"http","remotePort":80,'
+        b'"maxSessions":1,"idleTimeoutSec":60,"bandwidthKbps":0}]}',
+    ),
+    "SCHEMA",
+)
+inv(
+    "legacy_rule_with_service_type",
+    frame(
+        0x10,
+        3,
+        b'{"rev":1,"rules":[{"id":"r1","gen":1,"serviceType":"http",'
+        b'"allowedSources":["203.0.113.8/32"],"maxSessions":1,"idleTimeoutSec":60,'
+        b'"bandwidthKbps":0}]}',
+    ),
+    "SCHEMA",
+)
+inv(
+    "domain_auth_bad_id",
+    frame(
+        0x01,
+        1,
+        b'{"deviceId":"box-01","deviceToken":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",'
+        b'"firmware":"2.0.0","capacity":{"maxRules":16,"maxSessions":4,"maxPending":2},'
+        b'"mode":"domain"}',
+    ),
+    "SCHEMA",
+)
+inv(
+    "domain_auth_ok_with_port_ranges",
+    frame(
+        0x02,
+        1,
+        b'{"controlId":"0123456789abcdef0123456789abcdef","heartbeatSec":30,"deadSec":90,'
+        b'"limits":{"portRanges":[[18080,18089]],"maxRules":16,"maxSessions":4,'
+        b'"maxPending":2,"bandwidthKbps":0,"queueTimeoutMs":1500,"maxQueued":4},'
+        b'"mode":"domain"}',
+    ),
+    "SCHEMA",
+)
+inv(
+    "domain_auth_ok_bad_heartbeat",
+    frame(
+        0x02,
+        1,
+        b'{"controlId":"0123456789abcdef0123456789abcdef","heartbeatSec":15,"deadSec":45,'
+        b'"limits":{"maxRules":16,"maxSessions":4,"maxPending":2,"bandwidthKbps":0,'
+        b'"queueTimeoutMs":1500,"maxQueued":4},"mode":"domain"}',
+    ),
+    "SCHEMA",
+)
+inv(
+    "rule_result_mixed_fields",
+    frame(
+        0x11,
+        3,
+        b'{"rev":1,"results":[{"id":"r1","gen":1,"code":"OK","boundPort":18080,'
+        b'"publicHost":"r1.link.pubapp.dev"}]}',
+    ),
+    "SCHEMA",
 )
 
 out = {

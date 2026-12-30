@@ -270,6 +270,13 @@ func (s *Store) Apply(candidate *Policy, now time.Time) (*Policy, *config.Config
 	return s.ApplyChange(candidate, now, "")
 }
 func (s *Store) ApplyChange(candidate *Policy, now time.Time, reason string) (*Policy, *config.Config, error) {
+	return s.ApplyChangeWithUnbind(candidate, now, reason, nil)
+}
+
+// ApplyChangeWithUnbind atomically persists candidate as version+1 together
+// with binding cleanup for retired devices and any explicitly unbound
+// internal device IDs.
+func (s *Store) ApplyChangeWithUnbind(candidate *Policy, now time.Time, reason string, unbindInternalIDs []string) (*Policy, *config.Config, error) {
 	if s.ephemeral {
 		return nil, nil, ErrReadOnly
 	}
@@ -298,11 +305,15 @@ func (s *Store) ApplyChange(candidate *Policy, now time.Time, reason string) (*P
 	}
 	// Credential removal and retirement are part of the same transaction, including restores.
 	ledger := s.revoked
+	retiredInternalIDs := []string{}
 	for _, old := range s.current.Devices {
 		next := cand.DeviceByID(old.ID)
 		retired := next == nil || next.InternalID != old.InternalID
 		if retired {
 			ledger.RetiredDevices = append(ledger.RetiredDevices, RetiredDevice{old.InternalID, old.ID, FormatTime(now), reason})
+			if old.InternalID != "" {
+				retiredInternalIDs = append(retiredInternalIDs, old.InternalID)
+			}
 		}
 		for _, slot := range old.TokenSlots {
 			keep := false
@@ -345,8 +356,26 @@ func (s *Store) ApplyChange(candidate *Policy, now time.Time, reason string) (*P
 		if n, _ := r.RowsAffected(); n != 1 {
 			return errors.New("stale policy version")
 		}
-		_, e = tx.Exec("DELETE FROM policy_versions WHERE version NOT IN (SELECT version FROM policy_versions ORDER BY version DESC LIMIT ?)", keep)
-		return e
+		if _, e := tx.Exec("DELETE FROM policy_versions WHERE version NOT IN (SELECT version FROM policy_versions ORDER BY version DESC LIMIT ?)", keep); e != nil {
+			return e
+		}
+		for _, internalID := range retiredInternalIDs {
+			if _, e := tx.Exec("DELETE FROM device_bindings WHERE internal_id=?", internalID); e != nil {
+				return e
+			}
+			if _, e := tx.Exec("UPDATE rule_domains SET is_current=0 WHERE internal_id=?", internalID); e != nil {
+				return e
+			}
+		}
+		for _, internalID := range unbindInternalIDs {
+			if internalID == "" {
+				continue
+			}
+			if _, e := tx.Exec("DELETE FROM device_bindings WHERE internal_id=?", internalID); e != nil {
+				return e
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, nil, err

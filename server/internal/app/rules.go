@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strings"
 	"time"
 
 	"yeebox/server/internal/device"
@@ -18,12 +19,16 @@ import (
 
 // ruleEntry is one rule in the last accepted snapshot of a control generation.
 type ruleEntry struct {
-	desc     protocol.Rule
-	result   protocol.RuleResultItem
-	rt       *session.Rule
-	lst      *listener.Listener
-	control  *device.Control
-	deviceID string
+	desc        protocol.Rule
+	result      protocol.RuleResultItem
+	rt          *session.Rule
+	lst         *listener.Listener
+	control     *device.Control
+	deviceID    string
+	host        string
+	serviceType string
+	label       string
+	tlsName     string
 }
 
 // controlSnapshot caches the last accepted RULE_SYNC snapshot for idempotent
@@ -72,7 +77,11 @@ func (a *App) handleRuleSync(c *device.Control, req *protocol.RuleSync, rawBody 
 	if a.shuttingDown.Load() {
 		results := make([]protocol.RuleResultItem, 0, len(req.Rules))
 		for _, r := range req.Rules {
-			results = append(results, protocol.RuleResultItem{ID: r.ID, Gen: r.Gen, Code: "LISTENER_FAILED", BoundPort: nil})
+			if c.DomainMode() {
+				results = append(results, protocol.RuleResultItem{ID: r.ID, Gen: r.Gen, Code: "DOMAIN_ALLOC_FAILED", Domain: true})
+			} else {
+				results = append(results, protocol.RuleResultItem{ID: r.ID, Gen: r.Gen, Code: "LISTENER_FAILED", BoundPort: nil})
+			}
 		}
 		a.routerMu.Unlock()
 		c.EnqueueRuleResult(reqID, req.Rev, results)
@@ -127,11 +136,17 @@ func (a *App) handleRuleSync(c *device.Control, req *protocol.RuleSync, rawBody 
 			break
 		}
 		seenID[r.ID] = struct{}{}
-		if _, dup := seenPort[r.RemotePort]; dup {
-			bad = "duplicate_port"
+		if c.DomainMode() != r.IsDomain() {
+			bad = "mixed_mode"
 			break
 		}
-		seenPort[r.RemotePort] = struct{}{}
+		if !c.DomainMode() {
+			if _, dup := seenPort[r.RemotePort]; dup {
+				bad = "duplicate_port"
+				break
+			}
+			seenPort[r.RemotePort] = struct{}{}
+		}
 	}
 	if bad != "" {
 		a.routerMu.Unlock()
@@ -174,11 +189,23 @@ func (a *App) handleRuleSync(c *device.Control, req *protocol.RuleSync, rawBody 
 
 	// 3. Classify unchanged (keep runtime) vs revoked/new/changed.
 	type revokeTarget struct {
-		lst *listener.Listener
-		rt  *session.Rule
+		lst       *listener.Listener
+		rt        *session.Rule
+		host      string
+		controlID string
+		ruleID    string
+		gen       uint32
+		instance  uint64
 	}
 	var toRevoke []revokeTarget
 	changed := make(map[string]protocol.Rule)
+	makeTarget := func(prev *ruleEntry) revokeTarget {
+		t := revokeTarget{lst: prev.lst, rt: prev.rt, host: prev.host, controlID: c.ControlID(), ruleID: prev.desc.ID, gen: prev.desc.Gen}
+		if prev.rt != nil {
+			t.instance = prev.rt.Instance()
+		}
+		return t
+	}
 	for _, r := range req.Rules {
 		prev := oldEntries[r.ID]
 		unchanged := prev != nil &&
@@ -189,7 +216,7 @@ func (a *App) handleRuleSync(c *device.Control, req *protocol.RuleSync, rawBody 
 		}
 		changed[r.ID] = r
 		if prev != nil && (prev.lst != nil || prev.rt != nil) {
-			toRevoke = append(toRevoke, revokeTarget{lst: prev.lst, rt: prev.rt})
+			toRevoke = append(toRevoke, makeTarget(prev))
 		}
 	}
 	for id, prev := range oldEntries {
@@ -197,13 +224,17 @@ func (a *App) handleRuleSync(c *device.Control, req *protocol.RuleSync, rawBody 
 			continue
 		}
 		if prev.lst != nil || prev.rt != nil {
-			toRevoke = append(toRevoke, revokeTarget{lst: prev.lst, rt: prev.rt})
+			toRevoke = append(toRevoke, makeTarget(prev))
 		}
 	}
 
 	// Revoke removed/changed rules first so their ports, queues and sessions
-	// are released before new listeners bind (atomic port reuse).
+	// are released before new listeners bind (atomic port reuse). Domain
+	// routes are detached only for this exact generation/instance.
 	for _, t := range toRevoke {
+		if t.host != "" {
+			a.removeDomainRoute(t.host, t.controlID, t.ruleID, t.gen, t.instance)
+		}
 		if t.lst != nil {
 			_ = t.lst.Close()
 		}
@@ -223,6 +254,13 @@ func (a *App) handleRuleSync(c *device.Control, req *protocol.RuleSync, rawBody 
 			res, rt, lst := a.evaluateRuleLocked(c, r, limits, start)
 			entry = &ruleEntry{
 				desc: r, result: res, rt: rt, lst: lst, control: c, deviceID: c.DeviceID(),
+				serviceType: r.ServiceType, label: r.Subdomain, tlsName: r.TLSName,
+			}
+			if res.PublicHost != nil {
+				entry.host = *res.PublicHost
+			}
+			if rt != nil && rt.IsDomain() {
+				entry.label = rt.Label()
 			}
 		} else {
 			entry = oldEntries[r.ID]
@@ -263,10 +301,27 @@ func (a *App) handleRuleSync(c *device.Control, req *protocol.RuleSync, rawBody 
 	}
 	for _, id := range order {
 		e := newEntries[id]
-		if e == nil || e.lst == nil {
+		if e == nil {
 			continue
 		}
-		if _, isChanged := changed[id]; isChanged {
+		if _, isChanged := changed[id]; !isChanged {
+			continue
+		}
+		if e.desc.IsDomain() {
+			// Open the route only after RULE_RESULT has been enqueued so the
+			// device always receives the result before a matching OPEN.
+			if e.rt != nil && e.result.Code == "OK" && e.result.PublicHost != nil && e.host != "" {
+				a.addDomainRoute(e.host, &domainRoute{
+					Host: e.host, ControlID: c.ControlID(), DeviceID: c.DeviceID(),
+					InternalID: c.InternalID(), RuleID: e.desc.ID, Gen: e.desc.Gen,
+					Instance: e.rt.Instance(), ServiceType: e.desc.ServiceType,
+					Label: e.label, TLSName: e.desc.TLSName, Control: c, Rule: e.rt,
+					Paused: a.domainPausedCached(c.InternalID(), e.desc.ID),
+				})
+			}
+			continue
+		}
+		if e.lst != nil {
 			e.lst.Start()
 		}
 	}
@@ -280,7 +335,102 @@ func (a *App) handleRuleSync(c *device.Control, req *protocol.RuleSync, rawBody 
 
 // evaluateRuleLocked evaluates policy for a new/changed rule and binds its
 // listener (not yet started). Caller holds routerMu.
+func (a *App) evaluateDomainRuleLocked(c *device.Control, r protocol.Rule, limits protocol.Limits, start time.Time) (protocol.RuleResultItem, *session.Rule, *listener.Listener) {
+	res := protocol.RuleResultItem{ID: r.ID, Gen: r.Gen, Domain: true}
+	fail := func(code, reason string) (protocol.RuleResultItem, *session.Rule, *listener.Listener) {
+		res.Code = code
+		res.PublicHost = nil
+		a.log.Warn("rule_bind", "event", "rule_bind",
+			"deviceId", c.DeviceID(), "controlId", c.ControlID(), "ruleId", r.ID, "gen", r.Gen,
+			"mode", "domain", "serviceType", r.ServiceType, "code", code, "reason", reason,
+			"durationMs", a.now().Sub(start).Milliseconds())
+		return res, nil, nil
+	}
+	normalized, err := policy.NormalizeDomainInput(r.Subdomain)
+	if err != nil {
+		return fail("DOMAIN_INVALID", "invalid_subdomain")
+	}
+	if r.MaxSessions > limits.MaxSessions {
+		return fail("QUOTA_EXCEEDED", "max_sessions_exceeds_limit")
+	}
+	if eng := a.engine.Load(); eng != nil {
+		dec := eng.AuthorizeDomainRule(c.DeviceID(), r.ID, a.now())
+		if !dec.Allowed {
+			code := dec.Code
+			if code == "" {
+				code = "DOMAIN_ALLOC_FAILED"
+			}
+			return fail(code, dec.Reason)
+		}
+	}
+	registry := a.domainRegistry()
+	internalID := c.InternalID()
+	if internalID == "" {
+		if cfg := a.cfg.Load(); cfg != nil {
+			if cd, ok := cfg.Device(c.DeviceID()); ok {
+				internalID = cd.InternalID
+			}
+		}
+	}
+	oldLabel := ""
+	if cur, ok, _ := registry.CurrentDomain(internalID, r.ID); ok {
+		oldLabel = cur.Label
+	}
+	label, err := registry.ClaimDomain(internalID, r.ID, normalized, a.now())
+	if err != nil {
+		switch {
+		case errors.Is(err, policy.ErrDomainInvalid):
+			return fail("DOMAIN_INVALID", "invalid_subdomain")
+		case errors.Is(err, policy.ErrDomainInUse):
+			return fail("DOMAIN_IN_USE", "domain_in_use")
+		default:
+			return fail("DOMAIN_ALLOC_FAILED", "domain_alloc_failed")
+		}
+	}
+	suffix := strings.ToLower(strings.TrimSpace(registry.DomainSuffix()))
+	suffix = strings.TrimPrefix(suffix, ".")
+	if suffix == "" {
+		suffix = policy.DefaultDomainSuffix
+	}
+	// Cache the persisted pause marker alongside the route so data-plane
+	// admission never queries SQLite.
+	paused := registry.DomainPaused(internalID, r.ID)
+	a.setDomainPausedCache(internalID, r.ID, paused)
+	if oldLabel != "" && oldLabel != label {
+		a.setDomainOwnerHistorical(oldLabel)
+	}
+	a.setDomainOwner(label, internalID, r.ID)
+	fullHost := label + "." + suffix
+	sessions, bandwidth := ruleCaps(a.engine.Load(), c.DeviceID(), r)
+	rt := a.sessions.RegisterRule(session.RuleParams{
+		Control:        c,
+		DeviceID:       c.DeviceID(),
+		RuleID:         r.ID,
+		Gen:            r.Gen,
+		RemotePort:     0,
+		MaxSessions:    sessions,
+		IdleTimeoutSec: r.IdleTimeoutSec,
+		BandwidthKbps:  bandwidth,
+		Domain:         true,
+		ServiceType:    r.ServiceType,
+		Label:          label,
+		FullHost:       fullHost,
+		TLSName:        r.TLSName,
+	})
+	hostCopy := fullHost
+	res.Code = "OK"
+	res.PublicHost = &hostCopy
+	a.log.Info("rule_bind", "event", "rule_bind",
+		"deviceId", c.DeviceID(), "controlId", c.ControlID(), "ruleId", r.ID, "gen", r.Gen,
+		"mode", "domain", "serviceType", r.ServiceType, "publicHost", fullHost,
+		"code", "OK", "durationMs", a.now().Sub(start).Milliseconds())
+	return res, rt, nil
+}
+
 func (a *App) evaluateRuleLocked(c *device.Control, r protocol.Rule, limits protocol.Limits, start time.Time) (protocol.RuleResultItem, *session.Rule, *listener.Listener) {
+	if r.IsDomain() {
+		return a.evaluateDomainRuleLocked(c, r, limits, start)
+	}
 	res := protocol.RuleResultItem{ID: r.ID, Gen: r.Gen}
 	fail := func(code string) (protocol.RuleResultItem, *session.Rule, *listener.Listener) {
 		res.Code = code
@@ -459,6 +609,7 @@ func (a *App) onListenerFailure(route listener.Route, code string) {
 // generation. Cleanup is matched by control generation and listener instance.
 func (a *App) handleControlClosed(c *device.Control) {
 	cid := c.ControlID()
+	a.removeRoutesByControl(cid)
 	a.routerMu.Lock()
 	snap := a.snaps[cid]
 	delete(a.snaps, cid)
@@ -488,8 +639,15 @@ func (a *App) enforcePolicy(e *policy.Engine) {
 		return
 	}
 	type revoke struct {
-		lst *listener.Listener
-		rt  *session.Rule
+		lst       *listener.Listener
+		rt        *session.Rule
+		host      string
+		controlID string
+		ruleID    string
+		gen       uint32
+		instance  uint64
+		downCode  string
+		control   *device.Control
 	}
 	var revokes []revoke
 	a.routerMu.Lock()
@@ -502,19 +660,40 @@ func (a *App) enforcePolicy(e *policy.Engine) {
 			if entry == nil || entry.control == nil || !entry.control.Active() {
 				continue
 			}
-			dec := e.AuthorizeRule(entry.deviceID, id, entry.desc.RemotePort, now)
+			var dec policy.RuleDecision
+			if entry.desc.IsDomain() {
+				dec = e.AuthorizeDomainRule(entry.deviceID, id, now)
+			} else {
+				dec = e.AuthorizeRule(entry.deviceID, id, entry.desc.RemotePort, now)
+			}
 			if dec.Allowed {
 				if entry.rt != nil {
 					entry.rt.SetCaps(ruleCaps(e, entry.deviceID, entry.desc))
 				}
 				continue
 			}
+			downCode := ""
+			if entry.desc.IsDomain() {
+				downCode = dec.Code
+				if downCode == "" || downCode == "PORT_DENIED" {
+					downCode = "DOMAIN_ALLOC_FAILED"
+				}
+			}
 			if entry.lst != nil || entry.rt != nil {
-				revokes = append(revokes, revoke{lst: entry.lst, rt: entry.rt})
+				rv := revoke{lst: entry.lst, rt: entry.rt, host: entry.host, controlID: entry.control.ControlID(), ruleID: entry.desc.ID, gen: entry.desc.Gen,
+					downCode: downCode, control: entry.control}
+				if entry.rt != nil {
+					rv.instance = entry.rt.Instance()
+				}
+				revokes = append(revokes, rv)
 			}
 			entry.lst = nil
 			entry.rt = nil
-			entry.result = protocol.RuleResultItem{ID: entry.desc.ID, Gen: entry.desc.Gen, Code: dec.Code, BoundPort: nil}
+			if entry.desc.IsDomain() {
+				entry.result = protocol.RuleResultItem{ID: entry.desc.ID, Gen: entry.desc.Gen, Code: downCode, Domain: true}
+			} else {
+				entry.result = protocol.RuleResultItem{ID: entry.desc.ID, Gen: entry.desc.Gen, Code: dec.Code, BoundPort: nil}
+			}
 			if snap.have {
 				for i := range snap.lastResults {
 					if snap.lastResults[i].ID == entry.desc.ID && snap.lastResults[i].Gen == entry.desc.Gen {
@@ -529,6 +708,12 @@ func (a *App) enforcePolicy(e *policy.Engine) {
 	}
 	a.routerMu.Unlock()
 	for _, r := range revokes {
+		if r.control != nil && r.downCode != "" {
+			r.control.EnqueueRuleDown(r.ruleID, r.gen, r.downCode)
+		}
+		if r.host != "" {
+			a.removeDomainRoute(r.host, r.controlID, r.ruleID, r.gen, r.instance)
+		}
 		if r.lst != nil {
 			_ = r.lst.Close()
 		}

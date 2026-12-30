@@ -176,6 +176,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if setup.store != nil && setup.hostCfg.PolicyFile != "" {
+		application.SetDomainStore(setup.store)
 		application.SetPolicyEngine(setup.store.Engine())
 	}
 	if err := application.Start(); err != nil {

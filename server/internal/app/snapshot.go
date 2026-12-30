@@ -13,17 +13,20 @@ import (
 // ControlSnapshot is a serialisable view of one online control generation.
 // TokenHash is server-internal and must never be sent to a browser.
 type ControlSnapshot struct {
-	DeviceID  string
-	ControlID string
-	TokenHash string
-	PeerIP    string
-	Firmware  string
-	Capacity  protocol.Capacity
-	Limits    protocol.Limits
-	CreatedAt time.Time
-	LastPing  time.Time
-	Paused    bool
-	Active    bool
+	DeviceID         string
+	InternalID       string
+	ReportedDeviceID string
+	DomainMode       bool
+	ControlID        string
+	TokenHash        string
+	PeerIP           string
+	Firmware         string
+	Capacity         protocol.Capacity
+	Limits           protocol.Limits
+	CreatedAt        time.Time
+	LastPing         time.Time
+	Paused           bool
+	Active           bool
 }
 
 // ControlSnapshots returns current control generations sorted by device id.
@@ -32,7 +35,8 @@ func (a *App) ControlSnapshots() []ControlSnapshot {
 	out := make([]ControlSnapshot, 0, len(ctrls))
 	for _, c := range ctrls {
 		out = append(out, ControlSnapshot{
-			DeviceID: c.DeviceID(), ControlID: c.ControlID(), TokenHash: c.TokenHash(),
+			DeviceID: c.DeviceID(), InternalID: c.InternalID(), ReportedDeviceID: c.ReportedDeviceID(),
+			DomainMode: c.DomainMode(), ControlID: c.ControlID(), TokenHash: c.TokenHash(),
 			PeerIP: c.RemoteIP().String(), Firmware: c.Firmware(), Capacity: c.Capacity(),
 			Limits: c.Limits(), CreatedAt: c.CreatedAt(), LastPing: c.LastPing(),
 			Paused: c.Paused(), Active: c.Active(),
@@ -50,6 +54,11 @@ type RuleSnapshot struct {
 	RuleID            string
 	Gen               uint32
 	Rev               uint32
+	Domain            bool
+	ServiceType       string
+	Subdomain         string
+	TLSName           string
+	PublicHost        *string
 	RemotePort        int
 	AllowedSources    []string
 	MaxSessions       int
@@ -78,6 +87,10 @@ func (a *App) RulesSnapshot() []RuleSnapshot {
 			}
 			rs := RuleSnapshot{
 				DeviceID: e.deviceID, RuleID: e.desc.ID, Gen: e.desc.Gen, Rev: snap.lastRev,
+				Domain:         e.desc.IsDomain(),
+				ServiceType:    e.desc.ServiceType,
+				Subdomain:      e.desc.Subdomain,
+				TLSName:        e.desc.TLSName,
 				RemotePort:     e.desc.RemotePort,
 				AllowedSources: append([]string(nil), e.desc.AllowedSources...),
 				MaxSessions:    e.desc.MaxSessions, IdleTimeoutSec: e.desc.IdleTimeoutSec,
@@ -90,6 +103,13 @@ func (a *App) RulesSnapshot() []RuleSnapshot {
 			if e.result.BoundPort != nil {
 				p := *e.result.BoundPort
 				rs.BoundPort = &p
+			}
+			if e.result.PublicHost != nil {
+				ph := *e.result.PublicHost
+				rs.PublicHost = &ph
+				if e.rt != nil && e.rt.Label() != "" {
+					rs.Subdomain = e.rt.Label()
+				}
 			}
 			if e.lst != nil {
 				rs.ListenerInstance = e.lst.Instance()

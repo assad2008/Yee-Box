@@ -208,6 +208,83 @@ bool yb_valid_id(const char *s)
     return true;
 }
 
+bool yb_valid_domain_device_id(const char *s)
+{
+    if (!s || strlen(s) != 16) {
+        return false;
+    }
+    for (size_t i = 0; i < 16; i++) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '2' && c <= '7'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool yb_valid_subdomain_label(const char *s)
+{
+    if (!s) {
+        return false;
+    }
+    size_t n = strlen(s);
+    if (n < 1 || n > 63) {
+        return false;
+    }
+    if (!((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= '0' && s[0] <= '9')) ||
+        !((s[n - 1] >= 'a' && s[n - 1] <= 'z') || (s[n - 1] >= '0' && s[n - 1] <= '9'))) {
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool parse_ipv4_u32(const char *s, size_t len, uint32_t *out);
+
+bool yb_valid_tls_name(const char *s)
+{
+    if (!s || s[0] == '\0') {
+        return false;
+    }
+    if (yb_valid_ipv4(s)) {
+        return true;
+    }
+    size_t n = strlen(s);
+    if (n > 253) {
+        return false;
+    }
+    size_t label = 0;
+    char prev = '-';
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (c == '.') {
+            if (label == 0 || prev == '-') {
+                return false;
+            }
+            label = 0;
+            prev = '.';
+            continue;
+        }
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) {
+            return false;
+        }
+        if (c == '-' && label == 0) {
+            return false;
+        }
+        label++;
+        if (label > 63) {
+            return false;
+        }
+        prev = c;
+    }
+    return label > 0 && prev != '-';
+}
+
 static bool parse_ipv4_u32(const char *s, size_t len, uint32_t *out)
 {
     if (!s || len == 0 || len > 15) {

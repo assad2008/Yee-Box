@@ -122,7 +122,7 @@ static bool get_string_array(cJSON *o, const char *name, char out[][20], int max
 /* Schema parsers                                                            */
 /* ------------------------------------------------------------------------- */
 
-static bool parse_limits(cJSON *o, yb_limits_t *out)
+static bool parse_limits(cJSON *o, bool domain, yb_limits_t *out)
 {
     static const char *const fields[] = {
         "portRanges", "sourceCidrs", "maxRules", "maxSessions", "maxPending",
@@ -131,50 +131,58 @@ static bool parse_limits(cJSON *o, yb_limits_t *out)
     if (!only_fields(o, fields, 8)) {
         return false;
     }
-    cJSON *ranges = field(o, "portRanges");
-    if (!ranges || !cJSON_IsArray(ranges)) {
-        return false;
-    }
-    int n = cJSON_GetArraySize(ranges);
-    if (n < 1 || n > YB_MAX_RANGES) {
-        return false;
-    }
     yb_limits_t lim;
     memset(&lim, 0, sizeof(lim));
-    int idx = 0;
-    for (cJSON *r = ranges->child; r; r = r->next) {
-        if (!cJSON_IsArray(r) || cJSON_GetArraySize(r) != 2) {
+    lim.domain = domain;
+    cJSON *ranges = field(o, "portRanges");
+    cJSON *srcs = field(o, "sourceCidrs");
+    if (domain) {
+        if (ranges || srcs) {
             return false;
         }
-        cJSON *lo = cJSON_GetArrayItem(r, 0);
-        cJSON *hi = cJSON_GetArrayItem(r, 1);
-        if (!lo || !hi || !cJSON_IsNumber(lo) || !cJSON_IsNumber(hi)) {
+    } else {
+        if (!ranges || !cJSON_IsArray(ranges)) {
             return false;
         }
-        double dl = lo->valuedouble, dh = hi->valuedouble;
-        if (dl < 1024 || dh > 65535 || dl > dh || (double)(long long)dl != dl ||
-            (double)(long long)dh != dh) {
+        int n = cJSON_GetArraySize(ranges);
+        if (n < 1 || n > YB_MAX_RANGES) {
             return false;
         }
-        lim.port_ranges[idx].lo = (uint16_t)(long long)dl;
-        lim.port_ranges[idx].hi = (uint16_t)(long long)dh;
-        for (int j = 0; j < idx; j++) {
-            if (!(lim.port_ranges[idx].hi < lim.port_ranges[j].lo ||
-                  lim.port_ranges[idx].lo > lim.port_ranges[j].hi)) {
+        int idx = 0;
+        for (cJSON *r = ranges->child; r; r = r->next) {
+            if (!cJSON_IsArray(r) || cJSON_GetArraySize(r) != 2) {
                 return false;
             }
+            cJSON *lo = cJSON_GetArrayItem(r, 0);
+            cJSON *hi = cJSON_GetArrayItem(r, 1);
+            if (!lo || !hi || !cJSON_IsNumber(lo) || !cJSON_IsNumber(hi)) {
+                return false;
+            }
+            double dl = lo->valuedouble, dh = hi->valuedouble;
+            if (dl < 1024 || dh > 65535 || dl > dh || (double)(long long)dl != dl ||
+                (double)(long long)dh != dh) {
+                return false;
+            }
+            lim.port_ranges[idx].lo = (uint16_t)(long long)dl;
+            lim.port_ranges[idx].hi = (uint16_t)(long long)dh;
+            for (int j = 0; j < idx; j++) {
+                if (!(lim.port_ranges[idx].hi < lim.port_ranges[j].lo ||
+                      lim.port_ranges[idx].lo > lim.port_ranges[j].hi)) {
+                    return false;
+                }
+            }
+            idx++;
         }
-        idx++;
-    }
-    lim.port_range_count = idx;
+        lim.port_range_count = idx;
 
-    char cidrs[YB_MAX_SOURCES][20];
-    if (!get_string_array(o, "sourceCidrs", cidrs, YB_MAX_SOURCES,
-                          &lim.source_cidr_count, yb_valid_cidr_v4) ||
-        lim.source_cidr_count < 1) {
-        return false;
+        char cidrs[YB_MAX_SOURCES][20];
+        if (!get_string_array(o, "sourceCidrs", cidrs, YB_MAX_SOURCES,
+                              &lim.source_cidr_count, yb_valid_cidr_v4) ||
+            lim.source_cidr_count < 1) {
+            return false;
+        }
+        memcpy(lim.source_cidrs, cidrs, sizeof(cidrs));
     }
-    memcpy(lim.source_cidrs, cidrs, sizeof(cidrs));
 
     long long v = 0;
     if (!get_int(o, "maxRules", 1, 4096, &v)) return false;
@@ -196,30 +204,47 @@ static bool parse_limits(cJSON *o, yb_limits_t *out)
     return true;
 }
 
+static bool parse_mode_field(cJSON *root, bool *domain)
+{
+    *domain = false;
+    cJSON *m = field(root, "mode");
+    if (!m) {
+        return true;
+    }
+    if (!cJSON_IsString(m) || !m->valuestring || strcmp(m->valuestring, "domain") != 0) {
+        return false;
+    }
+    *domain = true;
+    return true;
+}
+
 bool yb_parse_auth_ok(const char *body, size_t len, yb_auth_ok_t *out)
 {
     cJSON *root = NULL;
     if (!yb_json_parse_object(body, len, &root)) {
         return false;
     }
-    static const char *const fields[] = { "controlId", "heartbeatSec", "deadSec", "limits" };
+    static const char *const fields[] = { "controlId", "heartbeatSec", "deadSec", "limits", "mode" };
     yb_auth_ok_t res;
     memset(&res, 0, sizeof(res));
     long long hb = 0, dead = 0;
+    bool domain = false;
     cJSON *lim = field(root, "limits");
-    bool ok = only_fields(root, fields, 4) &&
+    bool ok = only_fields(root, fields, 5) &&
+              parse_mode_field(root, &domain) &&
               get_str(root, "controlId", res.control_id, sizeof(res.control_id)) &&
               yb_valid_hex32(res.control_id) &&
               get_int(root, "heartbeatSec", 1, 300, &hb) &&
               get_int(root, "deadSec", 1, 600, &dead) &&
-              hb == 15 && dead == 45 &&
-              lim && parse_limits(lim, &res.limits);
+              ((domain && hb == 30 && dead == 90) || (!domain && hb == 15 && dead == 45)) &&
+              lim && parse_limits(lim, domain, &res.limits);
     cJSON_Delete(root);
     if (!ok) {
         return false;
     }
     res.heartbeat_sec = (int)hb;
     res.dead_sec = (int)dead;
+    res.domain_mode = domain;
     if (out) {
         *out = res;
     }
@@ -232,10 +257,12 @@ bool yb_parse_probe_ok(const char *body, size_t len, yb_limits_t *out)
     if (!yb_json_parse_object(body, len, &root)) {
         return false;
     }
-    static const char *const fields[] = { "limits" };
+    static const char *const fields[] = { "limits", "mode" };
     cJSON *lim = field(root, "limits");
     yb_limits_t res;
-    bool ok = only_fields(root, fields, 1) && lim && parse_limits(lim, &res);
+    bool domain = false;
+    bool ok = only_fields(root, fields, 2) && parse_mode_field(root, &domain) &&
+              lim && parse_limits(lim, domain, &res);
     cJSON_Delete(root);
     if (!ok) {
         return false;
@@ -256,6 +283,20 @@ bool yb_parse_pong(const char *body, size_t len)
     bool ok = only_fields(root, fields, 0);
     cJSON_Delete(root);
     return ok;
+}
+
+static bool rule_result_code_valid(const char *code)
+{
+    if (!code) return false;
+    return strcmp(code, YB_CODE_OK) == 0 ||
+           strcmp(code, YB_CODE_PORT_DENIED) == 0 ||
+           strcmp(code, YB_CODE_ACL_DENIED) == 0 ||
+           strcmp(code, YB_CODE_QUOTA_EXCEEDED) == 0 ||
+           strcmp(code, YB_CODE_PORT_IN_USE) == 0 ||
+           strcmp(code, YB_CODE_LISTENER_FAILED) == 0 ||
+           strcmp(code, YB_CODE_DOMAIN_INVALID) == 0 ||
+           strcmp(code, YB_CODE_DOMAIN_IN_USE) == 0 ||
+           strcmp(code, YB_CODE_DOMAIN_ALLOC_FAILED) == 0;
 }
 
 bool yb_parse_rule_result(const char *body, size_t len, yb_rule_result_t *out)
@@ -280,7 +321,9 @@ bool yb_parse_rule_result(const char *body, size_t len, yb_rule_result_t *out)
     memset(res, 0, sizeof(*res));
 
     static const char *const fields[] = { "rev", "results" };
-    static const char *const item_fields[] = { "id", "gen", "code", "boundPort" };
+    static const char *const item_fields[] = {
+        "id", "gen", "code", "boundPort", "publicHost",
+    };
     long long rev = 0;
     bool ok = only_fields(root, fields, 2) &&
               get_int(root, "rev", 1, 0x7FFFFFFFLL, &rev);
@@ -299,7 +342,7 @@ bool yb_parse_rule_result(const char *body, size_t len, yb_rule_result_t *out)
     res->rev = (uint32_t)rev;
     int i = 0;
     for (cJSON *it = arr->child; it && ok; it = it->next) {
-        if (!only_fields(it, item_fields, 4)) {
+        if (!only_fields(it, item_fields, 5)) {
             ok = false;
             break;
         }
@@ -307,33 +350,93 @@ bool yb_parse_rule_result(const char *body, size_t len, yb_rule_result_t *out)
         long long gen = 0;
         if (!get_str(it, "id", r->id, sizeof(r->id)) || !yb_valid_id(r->id) ||
             !get_int(it, "gen", 1, 0x7FFFFFFFLL, &gen) ||
-            !get_str(it, "code", r->code, sizeof(r->code)) || !yb_valid_code(r->code)) {
+            !get_str(it, "code", r->code, sizeof(r->code)) || !yb_valid_code(r->code) ||
+            !rule_result_code_valid(r->code)) {
             ok = false;
             break;
         }
         r->gen = (uint32_t)gen;
         cJSON *bp = field(it, "boundPort");
-        if (!bp) {
+        cJSON *ph = field(it, "publicHost");
+        if (!!bp == !!ph) {
             ok = false;
             break;
         }
-        if (cJSON_IsNull(bp)) {
-            r->has_bound_port = false;
-        } else if (cJSON_IsNumber(bp)) {
-            double d = bp->valuedouble;
-            if (d < 1 || d > 65535 || (double)(long long)d != d) {
+        if (bp) {
+            r->domain = false;
+            if (cJSON_IsNull(bp)) {
+                r->has_bound_port = false;
+            } else if (cJSON_IsNumber(bp)) {
+                double d = bp->valuedouble;
+                if (d < 1024 || d > 65535 || (double)(long long)d != d) {
+                    ok = false;
+                    break;
+                }
+                r->has_bound_port = true;
+                r->bound_port = (uint16_t)(long long)d;
+            } else {
                 ok = false;
                 break;
             }
-            r->has_bound_port = true;
-            r->bound_port = (uint16_t)(long long)d;
+            if ((strcmp(r->code, YB_CODE_OK) == 0) != r->has_bound_port) {
+                ok = false;
+                break;
+            }
         } else {
-            ok = false;
-            break;
-        }
-        if ((strcmp(r->code, YB_CODE_OK) == 0) != r->has_bound_port) {
-            ok = false;
-            break;
+            r->domain = true;
+            if (cJSON_IsNull(ph)) {
+                r->has_public_host = false;
+            } else if (cJSON_IsString(ph) && ph->valuestring) {
+                const char *h = ph->valuestring;
+                size_t hl = strlen(h);
+                if (hl < 3 || hl > 253 || !strchr(h, '.')) {
+                    ok = false;
+                    break;
+                }
+                /* Validate each dot-separated label. */
+                char tmp[254];
+                memcpy(tmp, h, hl + 1);
+                char *save = NULL;
+                int labels = 0;
+                for (char *lab = strtok_r(tmp, ".", &save); lab; lab = strtok_r(NULL, ".", &save)) {
+                    if (!yb_valid_subdomain_label(lab)) {
+                        ok = false;
+                        break;
+                    }
+                    labels++;
+                }
+                if (!ok || labels < 2) {
+                    ok = false;
+                    break;
+                }
+                /* Domain mode is fixed to one label under link.pubapp.dev. */
+                static const char suffix[] = ".link.pubapp.dev";
+                size_t slen = sizeof(suffix) - 1;
+                if (hl <= slen || strcmp(h + hl - slen, suffix) != 0) {
+                    ok = false;
+                    break;
+                }
+                if (hl - slen > 63) {
+                    ok = false;
+                    break;
+                }
+                char pref[64];
+                memcpy(pref, h, hl - slen);
+                pref[hl - slen] = '\0';
+                if (!yb_valid_subdomain_label(pref)) {
+                    ok = false;
+                    break;
+                }
+                strlcpy(r->public_host, h, sizeof(r->public_host));
+                r->has_public_host = true;
+            } else {
+                ok = false;
+                break;
+            }
+            if ((strcmp(r->code, YB_CODE_OK) == 0) != r->has_public_host) {
+                ok = false;
+                break;
+            }
         }
         i++;
     }
@@ -630,9 +733,9 @@ static esp_err_t finish_json_frame(uint8_t type, uint32_t request_id, cJSON *roo
 static cJSON *build_auth_body(const char *device_id, const char *token, const char *firmware,
                               int max_rules, int max_sessions, int max_pending)
 {
-    if (!yb_valid_id(device_id) || !yb_valid_token(token) || !firmware || firmware[0] == '\0' ||
-        strlen(firmware) > 64 || max_rules < 1 || max_sessions < 1 || max_pending < 1 ||
-        max_pending > max_sessions) {
+    if (!yb_valid_domain_device_id(device_id) || !yb_valid_token(token) || !firmware ||
+        firmware[0] == '\0' || strlen(firmware) > 64 || max_rules < 1 || max_sessions < 1 ||
+        max_pending < 1 || max_pending > max_sessions) {
         return NULL;
     }
     cJSON *o = cJSON_CreateObject();
@@ -648,6 +751,7 @@ static cJSON *build_auth_body(const char *device_id, const char *token, const ch
     cJSON_AddNumberToObject(cap, "maxRules", max_rules);
     cJSON_AddNumberToObject(cap, "maxSessions", max_sessions);
     cJSON_AddNumberToObject(cap, "maxPending", max_pending);
+    cJSON_AddStringToObject(o, "mode", "domain");
     return o;
 }
 
@@ -717,10 +821,34 @@ esp_err_t yb_build_rule_sync(uint32_t request_id, uint32_t rev,
     }
     for (int i = 0; i < rule_count; i++) {
         const yb_rule_wire_t *r = &rules[i];
-        if (!yb_valid_id(r->id) || r->gen < 1 || r->remote_port < 1024 ||
+        if (!yb_valid_id(r->id) || r->gen < 1 ||
             r->max_sessions < 1 || r->idle_timeout_sec < 30 || r->idle_timeout_sec > 86400 ||
-            (r->bandwidth_kbps != 0 && r->bandwidth_kbps < 64) || r->bandwidth_kbps > 100000 ||
-            r->allowed_source_count < 1 || r->allowed_source_count > YB_MAX_SOURCES) {
+            (r->bandwidth_kbps != 0 && r->bandwidth_kbps < 64) || r->bandwidth_kbps > 100000) {
+            cJSON_Delete(root);
+            return ESP_ERR_INVALID_ARG;
+        }
+        bool domain = r->domain || r->service_type[0] != '\0';
+        if (domain) {
+            if (strcmp(r->service_type, "http") != 0 && strcmp(r->service_type, "https") != 0 &&
+                strcmp(r->service_type, "tcp") != 0) {
+                cJSON_Delete(root);
+                return ESP_ERR_INVALID_ARG;
+            }
+            if (r->subdomain[0] != '\0' && !yb_valid_subdomain_label(r->subdomain)) {
+                cJSON_Delete(root);
+                return ESP_ERR_INVALID_ARG;
+            }
+            if (r->tls_name[0] != '\0') {
+                if (strcmp(r->service_type, "https") != 0 || !yb_valid_tls_name(r->tls_name)) {
+                    cJSON_Delete(root);
+                    return ESP_ERR_INVALID_ARG;
+                }
+            } else if (strcmp(r->service_type, "https") == 0) {
+                cJSON_Delete(root);
+                return ESP_ERR_INVALID_ARG;
+            }
+        } else if (r->remote_port < 1024 || r->allowed_source_count < 1 ||
+                   r->allowed_source_count > YB_MAX_SOURCES) {
             cJSON_Delete(root);
             return ESP_ERR_INVALID_ARG;
         }
@@ -731,20 +859,30 @@ esp_err_t yb_build_rule_sync(uint32_t request_id, uint32_t rev,
         }
         cJSON_AddStringToObject(o, "id", r->id);
         cJSON_AddNumberToObject(o, "gen", (double)r->gen);
-        cJSON_AddNumberToObject(o, "remotePort", r->remote_port);
-        cJSON *src = cJSON_AddArrayToObject(o, "allowedSources");
-        if (!src) {
-            cJSON_Delete(o);
-            cJSON_Delete(root);
-            return ESP_ERR_NO_MEM;
-        }
-        for (int j = 0; j < r->allowed_source_count; j++) {
-            if (!yb_valid_cidr_v4(r->allowed_sources[j])) {
+        if (domain) {
+            cJSON_AddStringToObject(o, "serviceType", r->service_type);
+            if (r->subdomain[0] != '\0') {
+                cJSON_AddStringToObject(o, "subdomain", r->subdomain);
+            }
+            if (strcmp(r->service_type, "https") == 0) {
+                cJSON_AddStringToObject(o, "tlsName", r->tls_name);
+            }
+        } else {
+            cJSON_AddNumberToObject(o, "remotePort", r->remote_port);
+            cJSON *src = cJSON_AddArrayToObject(o, "allowedSources");
+            if (!src) {
                 cJSON_Delete(o);
                 cJSON_Delete(root);
-                return ESP_ERR_INVALID_ARG;
+                return ESP_ERR_NO_MEM;
             }
-            cJSON_AddItemToArray(src, cJSON_CreateString(r->allowed_sources[j]));
+            for (int j = 0; j < r->allowed_source_count; j++) {
+                if (!yb_valid_cidr_v4(r->allowed_sources[j])) {
+                    cJSON_Delete(o);
+                    cJSON_Delete(root);
+                    return ESP_ERR_INVALID_ARG;
+                }
+                cJSON_AddItemToArray(src, cJSON_CreateString(r->allowed_sources[j]));
+            }
         }
         cJSON_AddNumberToObject(o, "maxSessions", r->max_sessions);
         cJSON_AddNumberToObject(o, "idleTimeoutSec", r->idle_timeout_sec);

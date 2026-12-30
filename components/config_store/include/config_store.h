@@ -12,9 +12,16 @@
 extern "C" {
 #endif
 
-#define YB_CFG_SCHEMA_VERSION      1u
+#define YB_CFG_SCHEMA_VERSION      2u
 #define YB_CFG_MAX_SNAPSHOT_BYTES  65536u
 #define YB_CFG_NVS_PARTITION       "yb_cfg"
+
+/* Fixed public access endpoint shared by connection, probe, reconnect and
+ * data connections (domain mode). */
+#define YB_TUNNEL_SERVER_HOST      "link.pubapp.dev"
+#define YB_TUNNEL_SERVER_PORT      7443u
+#define YB_TUNNEL_SERVER_TLS_NAME  "link.pubapp.dev"
+#define YB_TUNNEL_PUBLIC_SUFFIX    "link.pubapp.dev"
 
 ESP_EVENT_DECLARE_BASE(YB_EVENT);
 
@@ -64,8 +71,37 @@ esp_err_t config_store_wifi_get(char *ssid, size_t ssid_sz, char *security, size
 esp_err_t config_store_wifi_set(const char *ssid, const char *security,
                                 const char *password, bool hidden);
 bool config_store_wifi_has_saved(void);
+/* Stable 16-char lowercase Base32 tunnel device id stored in nvs/yb_factory
+ * key "tunnel_id"; generated once with esp_fill_random and verified by
+ * read-back. Never regenerates on NVS read errors. */
+esp_err_t config_store_tunnel_id(char out[17]);
+
 esp_err_t config_store_set_tunnel_token(const char *token); /* NULL/"" clears */
 bool config_store_get_tunnel_token(char out[44]);
+
+/* Two-phase tunnel token update: stage the new credential, commit the
+ * snapshot, then activate the staged credential. Discarding or a failed
+ * commit keeps the previously active token in use. */
+esp_err_t config_store_stage_tunnel_token(const char *token); /* NULL/"" stages clear */
+esp_err_t config_store_activate_staged_token(void);
+void config_store_discard_staged_token(void);
+
+/* Atomic snapshot + optional token commit. Holds the config store lock across
+ * staging, snapshot persistence, active pointer switch, and token activation,
+ * only posting YB_EVENT_CONFIG_CHANGED after both snapshot and token match.
+ * On boot after power loss, a staged token matching the active revision is
+ * automatically reconciled. */
+esp_err_t config_store_commit_with_token(const cJSON *candidate, uint32_t expected_rev,
+                                         const char *scope,
+                                         bool update_token, const char *token,
+                                         uint32_t *new_rev,
+                                         char *err_code, size_t code_sz,
+                                         char *err_field, size_t field_sz,
+                                         char *err_msg, size_t msg_sz);
+
+/* Atomically reads the current snapshot copy and active tunnel token under the
+ * same lock so tunnel_client never pairs a new snapshot with an old token. */
+esp_err_t config_store_get_tunnel_state(cJSON **snap_out, char token_out[44], bool *token_set);
 
 /* Legacy panel namespace migration */
 bool config_store_legacy_wifi_read(char *ssid, size_t ssid_sz, char *pass, size_t pass_sz, bool *hidden);
@@ -110,6 +146,8 @@ void config_normalize_task(cJSON *task);
 void config_normalize_tunnel(cJSON *tunnel);
 
 /* CIDR helpers: accept canonical IPv4 CIDR or a single IPv4 (normalized /32). */
+bool config_validate_subdomain(const char *s);
+bool config_validate_tls_name(const char *s);
 bool config_normalize_cidr(const char *in, char out[20]);
 bool config_ipv4_in_cidr(const char *ip, const char *cidr);
 bool config_ipv4_private(const char *ip);

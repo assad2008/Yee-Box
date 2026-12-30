@@ -81,7 +81,7 @@ func (s *SessionStore) Create(acc Account, csrfSeed, clientIP string) (string, *
 		ID: "ms_" + idSuffix, TokenHash: hashToken(token),
 		AccountID: acc.ID, Username: acc.Username, DisplayName: acc.DisplayName,
 		Role: acc.Role, Groups: append([]string{}, acc.Groups...),
-		CSRF: csrf,
+		CSRF:      csrf,
 		CreatedAt: now, LastSeen: now,
 		IdleExpiresAt: now.Add(SessionIdleTTL), AbsoluteExpiresAt: now.Add(SessionAbsoluteTTL),
 		ClientIP: clientIP,

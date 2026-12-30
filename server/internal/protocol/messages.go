@@ -14,15 +14,46 @@ import (
 
 var (
 	idRe       = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+	domainIDRe = regexp.MustCompile(`^[a-z2-7]{16}$`)
+	labelRe    = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 	hex32Re    = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	hash64Re   = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	codeRe     = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,39}$`)
 	firmwareRe = regexp.MustCompile(`^[\x21-\x7e]{1,64}$`)
+	hostnameRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$`)
 )
 
 // ValidID checks the shared device/rule identifier format:
 // ^[a-z0-9][a-z0-9_-]{0,31}$.
 func ValidID(s string) bool { return idRe.MatchString(s) }
+
+// ValidDomainDeviceID checks the 16-character lowercase Base32 device id
+// reported by domain-mode ESP32 firmware (10 random bytes, RFC 4648 alphabet
+// without padding).
+func ValidDomainDeviceID(s string) bool { return domainIDRe.MatchString(s) }
+
+// NormalizeSubdomainLabel trims ASCII whitespace and lowercases a candidate
+// subdomain label. It returns ok=false when the normalized value is not a
+// single DNS label of 1..63 letters, digits or hyphens with alphanumeric ends.
+func NormalizeSubdomainLabel(s string) (string, bool) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if !labelRe.MatchString(s) {
+		return "", false
+	}
+	return s, true
+}
+
+// ValidSubdomainLabel checks an already normalized lowercase DNS label.
+func ValidSubdomainLabel(s string) bool { return labelRe.MatchString(s) }
+
+// ValidTLSServerName checks a DNS hostname or canonical IPv4 literal used for
+// upstream certificate verification.
+func ValidTLSServerName(s string) bool {
+	if _, ok := ParseCanonicalIPv4(s); ok {
+		return true
+	}
+	return len(s) <= 253 && hostnameRe.MatchString(s)
+}
 
 // ValidHex32 checks a 16-byte lowercase hexadecimal identifier (controlId,
 // sessionId).
@@ -156,8 +187,8 @@ type Capacity struct {
 
 // Limits is the negotiated policy returned in AUTH_OK/PROBE_OK.
 type Limits struct {
-	PortRanges     [][2]int `json:"portRanges"`
-	SourceCidrs    []string `json:"sourceCidrs"`
+	PortRanges     [][2]int `json:"portRanges,omitempty"`
+	SourceCidrs    []string `json:"sourceCidrs,omitempty"`
 	MaxRules       int      `json:"maxRules"`
 	MaxSessions    int      `json:"maxSessions"`
 	MaxPending     int      `json:"maxPending"`
@@ -173,6 +204,7 @@ type Auth struct {
 	DeviceToken string   `json:"deviceToken"`
 	Firmware    string   `json:"firmware"`
 	Capacity    Capacity `json:"capacity"`
+	Mode        string   `json:"mode,omitempty"`
 }
 
 func (*Auth) FrameType() Type            { return TypeAuth }
@@ -185,6 +217,7 @@ type AuthOK struct {
 	HeartbeatSec int    `json:"heartbeatSec"`
 	DeadSec      int    `json:"deadSec"`
 	Limits       Limits `json:"limits"`
+	Mode         string `json:"mode,omitempty"`
 }
 
 func (*AuthOK) FrameType() Type            { return TypeAuthOK }
@@ -197,6 +230,7 @@ type Probe struct {
 	DeviceToken string   `json:"deviceToken"`
 	Firmware    string   `json:"firmware"`
 	Capacity    Capacity `json:"capacity"`
+	Mode        string   `json:"mode,omitempty"`
 }
 
 func (*Probe) FrameType() Type            { return TypeProbe }
@@ -206,6 +240,7 @@ func (m *Probe) MessageRequestID() uint32 { return m.ReqID }
 type ProbeOK struct {
 	ReqID  uint32 `json:"-"`
 	Limits Limits `json:"limits"`
+	Mode   string `json:"mode,omitempty"`
 }
 
 func (*ProbeOK) FrameType() Type            { return TypeProbeOK }
@@ -231,11 +266,63 @@ func (m *Pong) MessageRequestID() uint32 { return m.ReqID }
 type Rule struct {
 	ID             string   `json:"id"`
 	Gen            uint32   `json:"gen"`
-	RemotePort     int      `json:"remotePort"`
-	AllowedSources []string `json:"allowedSources"`
+	ServiceType    string   `json:"serviceType,omitempty"`
+	Subdomain      string   `json:"subdomain,omitempty"`
+	TLSName        string   `json:"tlsName,omitempty"`
+	RemotePort     int      `json:"remotePort,omitempty"`
+	AllowedSources []string `json:"allowedSources,omitempty"`
 	MaxSessions    int      `json:"maxSessions"`
 	IdleTimeoutSec int      `json:"idleTimeoutSec"`
 	BandwidthKbps  int      `json:"bandwidthKbps"`
+}
+
+// IsDomain reports whether the rule uses the domain-mode schema.
+func (r Rule) IsDomain() bool { return r.ServiceType != "" }
+
+// MarshalJSON emits either the legacy port/ACL rule schema or the domain-mode
+// serviceType/subdomain/tlsName schema without mixing fields.
+func (r Rule) MarshalJSON() ([]byte, error) {
+	var b bytes.Buffer
+	b.WriteString(`{"id":`)
+	id, _ := json.Marshal(r.ID)
+	b.Write(id)
+	b.WriteString(`,"gen":`)
+	b.WriteString(strconv.FormatUint(uint64(r.Gen), 10))
+	if r.IsDomain() {
+		st, _ := json.Marshal(r.ServiceType)
+		b.WriteString(`,"serviceType":`)
+		b.Write(st)
+		if r.Subdomain != "" {
+			sub, _ := json.Marshal(r.Subdomain)
+			b.WriteString(`,"subdomain":`)
+			b.Write(sub)
+		}
+		if r.ServiceType == "https" && r.TLSName != "" {
+			tls, _ := json.Marshal(r.TLSName)
+			b.WriteString(`,"tlsName":`)
+			b.Write(tls)
+		}
+	} else {
+		b.WriteString(`,"remotePort":`)
+		b.WriteString(strconv.Itoa(r.RemotePort))
+		b.WriteString(`,"allowedSources":[`)
+		for i, src := range r.AllowedSources {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			s, _ := json.Marshal(src)
+			b.Write(s)
+		}
+		b.WriteByte(']')
+	}
+	b.WriteString(`,"maxSessions":`)
+	b.WriteString(strconv.Itoa(r.MaxSessions))
+	b.WriteString(`,"idleTimeoutSec":`)
+	b.WriteString(strconv.Itoa(r.IdleTimeoutSec))
+	b.WriteString(`,"bandwidthKbps":`)
+	b.WriteString(strconv.Itoa(r.BandwidthKbps))
+	b.WriteByte('}')
+	return b.Bytes(), nil
 }
 
 // RuleSync is RULE_SYNC (0x10) E->S.
@@ -250,10 +337,46 @@ func (m *RuleSync) MessageRequestID() uint32 { return m.ReqID }
 
 // RuleResultItem is one per-rule outcome in RULE_RESULT.
 type RuleResultItem struct {
-	ID        string `json:"id"`
-	Gen       uint32 `json:"gen"`
-	Code      string `json:"code"`
-	BoundPort *int   `json:"boundPort"`
+	ID         string  `json:"id"`
+	Gen        uint32  `json:"gen"`
+	Code       string  `json:"code"`
+	BoundPort  *int    `json:"-"`
+	PublicHost *string `json:"-"`
+	// Domain marks a domain-mode result so failures encode publicHost:null
+	// instead of boundPort:null.
+	Domain bool `json:"-"`
+}
+
+// MarshalJSON emits the mixed legacy (boundPort) / domain (publicHost) result
+// schema. Field order matches the shared protocol vectors.
+func (r RuleResultItem) MarshalJSON() ([]byte, error) {
+	var b bytes.Buffer
+	b.WriteString(`{"id":`)
+	id, _ := json.Marshal(r.ID)
+	b.Write(id)
+	b.WriteString(`,"gen":`)
+	b.WriteString(strconv.FormatUint(uint64(r.Gen), 10))
+	b.WriteString(`,"code":`)
+	code, _ := json.Marshal(r.Code)
+	b.Write(code)
+	if r.Domain {
+		b.WriteString(`,"publicHost":`)
+		if r.PublicHost == nil {
+			b.WriteString("null")
+		} else {
+			h, _ := json.Marshal(*r.PublicHost)
+			b.Write(h)
+		}
+	} else {
+		b.WriteString(`,"boundPort":`)
+		if r.BoundPort == nil {
+			b.WriteString("null")
+		} else {
+			b.WriteString(strconv.Itoa(*r.BoundPort))
+		}
+	}
+	b.WriteByte('}')
+	return b.Bytes(), nil
 }
 
 // RuleResult is RULE_RESULT (0x11) S->E.
@@ -402,6 +525,7 @@ type authWire struct {
 	DeviceToken *string       `json:"deviceToken"`
 	Firmware    *string       `json:"firmware"`
 	Capacity    *capacityWire `json:"capacity"`
+	Mode        *string       `json:"mode"`
 }
 
 type limitsWire struct {
@@ -420,15 +544,20 @@ type authOKWire struct {
 	HeartbeatSec *int        `json:"heartbeatSec"`
 	DeadSec      *int        `json:"deadSec"`
 	Limits       *limitsWire `json:"limits"`
+	Mode         *string     `json:"mode"`
 }
 
 type probeOKWire struct {
 	Limits *limitsWire `json:"limits"`
+	Mode   *string     `json:"mode"`
 }
 
 type ruleWire struct {
 	ID             *string   `json:"id"`
 	Gen            *uint32   `json:"gen"`
+	ServiceType    *string   `json:"serviceType"`
+	Subdomain      *string   `json:"subdomain"`
+	TLSName        *string   `json:"tlsName"`
 	RemotePort     *int      `json:"remotePort"`
 	AllowedSources *[]string `json:"allowedSources"`
 	MaxSessions    *int      `json:"maxSessions"`
@@ -442,10 +571,11 @@ type ruleSyncWire struct {
 }
 
 type ruleResultItemWire struct {
-	ID        *string         `json:"id"`
-	Gen       *uint32         `json:"gen"`
-	Code      *string         `json:"code"`
-	BoundPort json.RawMessage `json:"boundPort"`
+	ID         *string         `json:"id"`
+	Gen        *uint32         `json:"gen"`
+	Code       *string         `json:"code"`
+	BoundPort  json.RawMessage `json:"boundPort"`
+	PublicHost json.RawMessage `json:"publicHost"`
 }
 
 type ruleResultWire struct {
@@ -539,12 +669,18 @@ func decodeCapacity(w *capacityWire) (Capacity, error) {
 	return Capacity{MaxRules: maxRules, MaxSessions: maxSessions, MaxPending: maxPending}, nil
 }
 
-func validateLimits(l *Limits) error {
-	if err := CheckPortRanges(l.PortRanges, 8); err != nil {
-		return errf(ReasonSchema, "limits.%v", err)
-	}
-	if err := CheckSourceCidrs(l.SourceCidrs, 8); err != nil {
-		return errf(ReasonSchema, "limits.%v", err)
+func validateLimits(l *Limits, domain bool) error {
+	if domain {
+		if len(l.PortRanges) != 0 || len(l.SourceCidrs) != 0 {
+			return errf(ReasonSchema, "domain limits must omit portRanges and sourceCidrs")
+		}
+	} else {
+		if err := CheckPortRanges(l.PortRanges, 8); err != nil {
+			return errf(ReasonSchema, "limits.%v", err)
+		}
+		if err := CheckSourceCidrs(l.SourceCidrs, 8); err != nil {
+			return errf(ReasonSchema, "limits.%v", err)
+		}
 	}
 	if l.MaxRules < 1 || l.MaxRules > 4096 {
 		return errf(ReasonSchema, "limits.maxRules out of range")
@@ -567,24 +703,32 @@ func validateLimits(l *Limits) error {
 	return nil
 }
 
-func decodeLimits(w *limitsWire) (Limits, error) {
+func decodeLimits(w *limitsWire, domain bool) (Limits, error) {
 	if w == nil {
 		return Limits{}, errf(ReasonSchema, "missing required field \"limits\"")
 	}
-	rawRanges, err := ptrValue(w.PortRanges, "limits.portRanges")
-	if err != nil {
-		return Limits{}, err
-	}
-	ranges := make([][2]int, 0, len(rawRanges))
-	for i, pair := range rawRanges {
-		if len(pair) != 2 {
-			return Limits{}, errf(ReasonSchema, "limits.portRanges[%d] must contain two integers", i)
+	var ranges [][2]int
+	var cidrs []string
+	if domain {
+		if w.PortRanges != nil || w.SourceCidrs != nil {
+			return Limits{}, errf(ReasonSchema, "domain limits must omit portRanges and sourceCidrs")
 		}
-		ranges = append(ranges, [2]int{pair[0], pair[1]})
-	}
-	cidrs, err := ptrValue(w.SourceCidrs, "limits.sourceCidrs")
-	if err != nil {
-		return Limits{}, err
+	} else {
+		rawRanges, err := ptrValue(w.PortRanges, "limits.portRanges")
+		if err != nil {
+			return Limits{}, err
+		}
+		ranges = make([][2]int, 0, len(rawRanges))
+		for i, pair := range rawRanges {
+			if len(pair) != 2 {
+				return Limits{}, errf(ReasonSchema, "limits.portRanges[%d] must contain two integers", i)
+			}
+			ranges = append(ranges, [2]int{pair[0], pair[1]})
+		}
+		cidrs, err = ptrValue(w.SourceCidrs, "limits.sourceCidrs")
+		if err != nil {
+			return Limits{}, err
+		}
 	}
 	maxRules, err := ptrValue(w.MaxRules, "limits.maxRules")
 	if err != nil {
@@ -620,18 +764,30 @@ func decodeLimits(w *limitsWire) (Limits, error) {
 		QueueTimeoutMs: queueMs,
 		MaxQueued:      maxQueued,
 	}
-	if err := validateLimits(&l); err != nil {
+	if err := validateLimits(&l, domain); err != nil {
 		return Limits{}, err
 	}
 	return l, nil
 }
 
-func decodeAuthFields(w *authWire) (deviceID, token, firmware string, capacity Capacity, err error) {
+func decodeAuthFields(w *authWire) (deviceID, token, firmware, mode string, capacity Capacity, err error) {
 	deviceID, err = ptrValue(w.DeviceID, "deviceId")
 	if err != nil {
 		return
 	}
-	if !ValidID(deviceID) {
+	if w.Mode != nil {
+		mode = *w.Mode
+		if mode != "domain" {
+			err = errf(ReasonSchema, "invalid mode %q", mode)
+			return
+		}
+	}
+	if mode == "domain" {
+		if !ValidDomainDeviceID(deviceID) {
+			err = errf(ReasonSchema, "domain deviceId must be 16 lowercase base32 characters")
+			return
+		}
+	} else if !ValidID(deviceID) {
 		err = errf(ReasonSchema, "invalid deviceId")
 		return
 	}
@@ -670,25 +826,6 @@ func decodeRule(r *ruleWire) (Rule, error) {
 	if gen < 1 {
 		return Rule{}, errf(ReasonSchema, "rule.gen must be >= 1")
 	}
-	port, err := ptrValue(r.RemotePort, "rule.remotePort")
-	if err != nil {
-		return Rule{}, err
-	}
-	if port < 1024 || port > 65535 {
-		return Rule{}, errf(ReasonSchema, "rule.remotePort out of range")
-	}
-	sources, err := ptrValue(r.AllowedSources, "rule.allowedSources")
-	if err != nil {
-		return Rule{}, err
-	}
-	if len(sources) > 8 {
-		return Rule{}, errf(ReasonSchema, "rule.allowedSources exceeds 8 entries")
-	}
-	for _, s := range sources {
-		if _, ok := ParseIPv4Prefix(s); !ok {
-			return Rule{}, errf(ReasonSchema, "invalid allowedSources CIDR %q", s)
-		}
-	}
 	maxSessions, err := ptrValue(r.MaxSessions, "rule.maxSessions")
 	if err != nil {
 		return Rule{}, err
@@ -710,6 +847,68 @@ func decodeRule(r *ruleWire) (Rule, error) {
 	if !validBandwidthKbps(bw) {
 		return Rule{}, errf(ReasonSchema, "rule.bandwidthKbps out of range")
 	}
+	domain := r.ServiceType != nil || r.Subdomain != nil || r.TLSName != nil
+	if domain {
+		if r.RemotePort != nil || r.AllowedSources != nil {
+			return Rule{}, errf(ReasonSchema, "domain rule must not mix remotePort/allowedSources")
+		}
+		svc, err := ptrValue(r.ServiceType, "rule.serviceType")
+		if err != nil {
+			return Rule{}, err
+		}
+		if svc != "http" && svc != "https" && svc != "tcp" {
+			return Rule{}, errf(ReasonSchema, "invalid rule serviceType %q", svc)
+		}
+		sub := ""
+		if r.Subdomain != nil {
+			sub = *r.Subdomain
+			if len(sub) > 253 {
+				return Rule{}, errf(ReasonSchema, "rule.subdomain too long")
+			}
+		}
+		tlsName := ""
+		if r.TLSName != nil {
+			tlsName = *r.TLSName
+			if svc != "https" {
+				return Rule{}, errf(ReasonSchema, "rule.tlsName only allowed for https")
+			}
+			if !ValidTLSServerName(tlsName) {
+				return Rule{}, errf(ReasonSchema, "invalid rule.tlsName")
+			}
+		}
+		if svc == "https" && tlsName == "" {
+			return Rule{}, errf(ReasonSchema, "missing required field \"rule.tlsName\" for https")
+		}
+		return Rule{
+			ID:             id,
+			Gen:            gen,
+			ServiceType:    svc,
+			Subdomain:      sub,
+			TLSName:        tlsName,
+			MaxSessions:    maxSessions,
+			IdleTimeoutSec: idle,
+			BandwidthKbps:  bw,
+		}, nil
+	}
+	port, err := ptrValue(r.RemotePort, "rule.remotePort")
+	if err != nil {
+		return Rule{}, err
+	}
+	if port < 1024 || port > 65535 {
+		return Rule{}, errf(ReasonSchema, "rule.remotePort out of range")
+	}
+	sources, err := ptrValue(r.AllowedSources, "rule.allowedSources")
+	if err != nil {
+		return Rule{}, err
+	}
+	if len(sources) > 8 {
+		return Rule{}, errf(ReasonSchema, "rule.allowedSources exceeds 8 entries")
+	}
+	for _, s := range sources {
+		if _, ok := ParseIPv4Prefix(s); !ok {
+			return Rule{}, errf(ReasonSchema, "invalid allowedSources CIDR %q", s)
+		}
+	}
 	return Rule{
 		ID:             id,
 		Gen:            gen,
@@ -722,12 +921,15 @@ func decodeRule(r *ruleWire) (Rule, error) {
 }
 
 var ruleResultCodes = map[string]struct{}{
-	"OK":              {},
-	"PORT_DENIED":     {},
-	"ACL_DENIED":      {},
-	"QUOTA_EXCEEDED":  {},
-	"PORT_IN_USE":     {},
-	"LISTENER_FAILED": {},
+	"OK":                  {},
+	"PORT_DENIED":         {},
+	"ACL_DENIED":          {},
+	"QUOTA_EXCEEDED":      {},
+	"PORT_IN_USE":         {},
+	"LISTENER_FAILED":     {},
+	"DOMAIN_INVALID":      {},
+	"DOMAIN_IN_USE":       {},
+	"DOMAIN_ALLOC_FAILED": {},
 }
 
 func parseBoundPort(raw json.RawMessage, code string) (*int, error) {
@@ -753,6 +955,38 @@ func parseBoundPort(raw json.RawMessage, code string) (*int, error) {
 	return &port, nil
 }
 
+func parsePublicHost(raw json.RawMessage, code string) (*string, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, errf(ReasonSchema, "missing required field \"publicHost\"")
+	}
+	if string(bytes.TrimSpace(raw)) == "null" {
+		if code == "OK" {
+			return nil, errf(ReasonSchema, "OK result requires non-null publicHost")
+		}
+		return nil, nil
+	}
+	if code != "OK" {
+		return nil, errf(ReasonSchema, "failed result requires null publicHost")
+	}
+	var host string
+	if err := json.Unmarshal(raw, &host); err != nil {
+		return nil, errf(ReasonSchema, "publicHost must be a string or null")
+	}
+	if len(host) < 3 || len(host) > 253 {
+		return nil, errf(ReasonSchema, "publicHost out of range")
+	}
+	labels := strings.Split(host, ".")
+	if len(labels) < 2 {
+		return nil, errf(ReasonSchema, "publicHost must be a fully qualified domain")
+	}
+	for _, l := range labels {
+		if !ValidSubdomainLabel(l) {
+			return nil, errf(ReasonSchema, "invalid publicHost label %q", l)
+		}
+	}
+	return &host, nil
+}
+
 // DecodeBody decodes a frame body for the given type and requestId. The frame
 // layer must already have validated type, role, requestId and length.
 func DecodeBody(t Type, body []byte, reqID uint32) (Message, error) {
@@ -770,21 +1004,21 @@ func DecodeBody(t Type, body []byte, reqID uint32) (Message, error) {
 		if err := DecodeStrict(body, &w); err != nil {
 			return nil, err
 		}
-		id, token, fw, cap, err := decodeAuthFields(&w)
+		id, token, fw, mode, cap, err := decodeAuthFields(&w)
 		if err != nil {
 			return nil, err
 		}
-		return &Auth{ReqID: reqID, DeviceID: id, DeviceToken: token, Firmware: fw, Capacity: cap}, nil
+		return &Auth{ReqID: reqID, DeviceID: id, DeviceToken: token, Firmware: fw, Capacity: cap, Mode: mode}, nil
 	case TypeProbe:
 		var w authWire
 		if err := DecodeStrict(body, &w); err != nil {
 			return nil, err
 		}
-		id, token, fw, cap, err := decodeAuthFields(&w)
+		id, token, fw, mode, cap, err := decodeAuthFields(&w)
 		if err != nil {
 			return nil, err
 		}
-		return &Probe{ReqID: reqID, DeviceID: id, DeviceToken: token, Firmware: fw, Capacity: cap}, nil
+		return &Probe{ReqID: reqID, DeviceID: id, DeviceToken: token, Firmware: fw, Capacity: cap, Mode: mode}, nil
 	case TypeAuthOK:
 		var w authOKWire
 		if err := DecodeStrict(body, &w); err != nil {
@@ -805,24 +1039,42 @@ func DecodeBody(t Type, body []byte, reqID uint32) (Message, error) {
 		if err != nil {
 			return nil, err
 		}
-		if hb != 15 || dead != 45 {
+		mode := ""
+		if w.Mode != nil {
+			mode = *w.Mode
+			if mode != "domain" {
+				return nil, errf(ReasonSchema, "invalid mode %q", mode)
+			}
+		}
+		if mode == "domain" {
+			if hb != 30 || dead != 90 {
+				return nil, errf(ReasonSchema, "domain heartbeatSec must be 30 and deadSec 90")
+			}
+		} else if hb != 15 || dead != 45 {
 			return nil, errf(ReasonSchema, "heartbeatSec must be 15 and deadSec 45")
 		}
-		limits, err := decodeLimits(w.Limits)
+		limits, err := decodeLimits(w.Limits, mode == "domain")
 		if err != nil {
 			return nil, err
 		}
-		return &AuthOK{ReqID: reqID, ControlID: cid, HeartbeatSec: hb, DeadSec: dead, Limits: limits}, nil
+		return &AuthOK{ReqID: reqID, ControlID: cid, HeartbeatSec: hb, DeadSec: dead, Limits: limits, Mode: mode}, nil
 	case TypeProbeOK:
 		var w probeOKWire
 		if err := DecodeStrict(body, &w); err != nil {
 			return nil, err
 		}
-		limits, err := decodeLimits(w.Limits)
+		mode := ""
+		if w.Mode != nil {
+			mode = *w.Mode
+			if mode != "domain" {
+				return nil, errf(ReasonSchema, "invalid mode %q", mode)
+			}
+		}
+		limits, err := decodeLimits(w.Limits, mode == "domain")
 		if err != nil {
 			return nil, err
 		}
-		return &ProbeOK{ReqID: reqID, Limits: limits}, nil
+		return &ProbeOK{ReqID: reqID, Limits: limits, Mode: mode}, nil
 	case TypePing:
 		var w struct{}
 		if err := DecodeStrict(body, &w); err != nil {
@@ -906,11 +1158,24 @@ func DecodeBody(t Type, body []byte, reqID uint32) (Message, error) {
 			if _, ok := ruleResultCodes[code]; !ok {
 				return nil, errf(ReasonSchema, "invalid rule result code %q", code)
 			}
-			bp, err := parseBoundPort(ri.BoundPort, code)
-			if err != nil {
-				return nil, err
+			hasBP := len(bytes.TrimSpace(ri.BoundPort)) > 0
+			hasPH := len(bytes.TrimSpace(ri.PublicHost)) > 0
+			if hasBP == hasPH {
+				return nil, errf(ReasonSchema, "result must contain exactly one of boundPort or publicHost")
 			}
-			results = append(results, RuleResultItem{ID: id, Gen: gen, Code: code, BoundPort: bp})
+			if hasPH {
+				ph, err := parsePublicHost(ri.PublicHost, code)
+				if err != nil {
+					return nil, err
+				}
+				results = append(results, RuleResultItem{ID: id, Gen: gen, Code: code, PublicHost: ph, Domain: true})
+			} else {
+				bp, err := parseBoundPort(ri.BoundPort, code)
+				if err != nil {
+					return nil, err
+				}
+				results = append(results, RuleResultItem{ID: id, Gen: gen, Code: code, BoundPort: bp})
+			}
 		}
 		return &RuleResult{ReqID: reqID, Rev: rev, Results: results}, nil
 	case TypeOpen:
@@ -1191,14 +1456,23 @@ func decodeSessionCode(w *sessionCodeWire) (sessionCode, error) {
 // forwarding-relevant fields of a rule, used for snapshot generation checks.
 // allowedSources ordering is not significant.
 func NormalizeRuleForCompare(r Rule) string {
-	srcs := append([]string(nil), r.AllowedSources...)
-	sort.Strings(srcs)
 	var b strings.Builder
 	b.WriteString(r.ID)
-	b.WriteByte('|')
-	b.WriteString(strconv.Itoa(r.RemotePort))
-	b.WriteByte('|')
-	b.WriteString(strings.Join(srcs, ","))
+	if r.IsDomain() {
+		b.WriteString("|domain|")
+		b.WriteString(r.ServiceType)
+		b.WriteByte('|')
+		b.WriteString(r.Subdomain)
+		b.WriteByte('|')
+		b.WriteString(r.TLSName)
+	} else {
+		srcs := append([]string(nil), r.AllowedSources...)
+		sort.Strings(srcs)
+		b.WriteString("|port|")
+		b.WriteString(strconv.Itoa(r.RemotePort))
+		b.WriteByte('|')
+		b.WriteString(strings.Join(srcs, ","))
+	}
 	b.WriteByte('|')
 	b.WriteString(strconv.Itoa(r.MaxSessions))
 	b.WriteByte('|')
