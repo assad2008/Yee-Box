@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>登录 - YeeBox</title>
+<script>(function(){try{var t=localStorage.getItem('yeebox-theme');if(!t){t=matchMedia('(prefers-color-scheme: light)').matches?'light':'dark';}document.documentElement.dataset.theme=t;}catch(e){}})();</script>
+<link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+<div class="auth-wrap">
+  <div class="card auth-card">
+    <div class="row between">
+      <div><h1 style="margin:0">YeeBox 登录</h1><div class="small muted">请输入管理账户和密码</div></div>
+      <button class="theme-btn" id="themeBtn" type="button">主题</button>
+    </div>
+    <div id="msg" class="banner bad hidden"></div>
+    <form id="loginForm" autocomplete="on">
+      <label for="username">账户</label>
+      <input type="text" id="username" value="admin" autocomplete="username" required>
+      <label for="password">密码</label>
+      <div class="pw-wrap">
+        <input type="password" id="password" autocomplete="current-password" required autofocus>
+        <button type="button" id="showPw">显示</button>
+      </div>
+      <div class="actions" style="margin-top:14px">
+        <button class="primary" type="submit" id="loginBtn" style="flex:1">登录</button>
+      </div>
+    </form>
+    <div class="row" style="margin-top:12px">
+      <a id="setupLink" class="hidden" href="/setup">免登录配置 Wi-Fi</a>
+    </div>
+  </div>
+</div>
+<script type="module" src="/assets/login.js"></script>
+</body>
+</html>

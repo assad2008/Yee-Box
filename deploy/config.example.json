@@ -1,0 +1,25 @@
+{
+  "listen": "0.0.0.0:7443",
+  "publicBind": "0.0.0.0",
+  "certFile": "/etc/yeebox/fullchain.pem",
+  "keyFile": "/etc/yeebox/privkey.pem",
+  "reservedPorts": [22, 80, 443, 7443],
+  "maxSessions": 64,
+  "maxPending": 16,
+  "maxQueued": 32,
+  "queueTimeoutMs": 1500,
+  "devices": [
+    {
+      "id": "box-01",
+      "enabled": true,
+      "tokenHashes": ["<替换为64位小写十六进制摘要>"],
+      "portRanges": [[18080, 18089]],
+      "sourceCidrs": ["203.0.113.8/32"],
+      "maxRules": 10,
+      "maxSessions": 4,
+      "maxPending": 2,
+      "maxQueued": 4,
+      "bandwidthKbps": 4096
+    }
+  ]
+}

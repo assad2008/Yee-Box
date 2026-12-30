@@ -4,14 +4,26 @@ idf_component_register(
          "led_rgb.c"
          "wifi_mgr.c"
          "web_server.c"
+         "device_identity.c"
     INCLUDE_DIRS "."
-    EMBED_TXTFILES "www/index.html"
+    EMBED_TXTFILES
+        "www/setup.html"
+        "www/login.html"
+        "www/admin.html"
+        "www/app.css"
+        "www/api.js"
+        "www/ui.js"
+        "www/setup.js"
+        "www/login.js"
+        "www/admin.js"
+        "www/views.js"
     REQUIRES
         esp_wifi
         esp_event
         esp_netif
         nvs_flash
         esp_http_server
+        esp_https_server
         json
         esp_driver_rmt
         esp_driver_tsens
@@ -25,4 +37,15 @@ idf_component_register(
         heap
         esp_system
         lwip
+        mbedtls
+        mdns
+        config_store
+        auth
+        jobs
+        system_manager
+        net_tools
+        scheduler
+        tunnel_client
+        ota_manager
+        yb_protocol
 )

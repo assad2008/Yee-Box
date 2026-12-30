@@ -1,220 +1,150 @@
-# ESP32-S3-N16R8 开发板记录
+# YeeBox — ESP32 微型网络工具箱
 
-> 实测确认日期：2026-12-29
+按 `docs/YeeBox-ESP32-S3.md`（V2.3）实现的固件与 Go 中转节点工程。支持两类板型档案：
 
-## 结论
+| 档案（`YB_BOARD`） | 目标 | 硬件基线 | 签名镜像 `project_name` | 关键能力上限 |
+|---|---|---|---|---|
+| `s3-n16r8` | `esp32s3` | 16 MiB Flash、8 MiB Octal PSRAM | `yb-s3-n16r8-p1` | 4 会话、32 规则（16 启用）、16 任务、256 条日志、8 KiB 缓冲 |
+| `esp32-4m` | `esp32` | 4 MiB Flash、无 PSRAM（ESP32-WROOM-32 类） | `yb-esp32-4m-p1` | 1 会话、8 规则（4 启用）、4 任务、64 条日志、4 KiB 缓冲 |
 
-当前连接的开发板确认为 **ESP32-S3-N16R8**（ESP32-S3，16MB Flash + 8MB PSRAM），通过板载 **CH340** USB 转串口芯片连接，串口为 `COM3`。
+当前开发板实测：ESP32-S3-N16R8（ESP32-S3 rev v0.2，16MB Flash，8MB Octal PSRAM，CH340 串口 `COM3`，MAC `1c:29:04:4e:a7:60`）。
 
-开发环境默认使用 `D:\Espressif` 下的 **ESP-IDF v5.5.4** 及其自带的 Python 3.11 环境、esptool（v4.12.dev1）。
+## 目录结构
 
-## 实测芯片信息
+```text
+main/                  app_main、板卡/Wi-Fi 驱动、HTTPS Web 入口、嵌入页面与 JS 模块
+components/
+  yb_protocol/         YB/1 帧编解码、严格 JSON、消息解析/构造、字段校验
+  config_store/        yb_cfg 分区 A/B 快照、凭据、CRC、ETag 版本与配置校验
+  auth/                PBKDF2-HMAC-SHA256 管理员账户、会话、CSRF、二次确认票据、限频
+  jobs/                后台作业队列（最多 4 排队、终态保留 16 条/10 分钟）
+  system_manager/      运行日志、SNTP 时间状态、状态/设置/菜单/备份恢复、资源保护、自检
+  net_tools/           Ping/DNS/TCP/HTTP(S)/Tunnel 诊断与目标范围校验
+  scheduler/           定时任务（interval/daily/weekly）、跳过/重试/运行记录
+  ota_manager/         签名 OTA 流式写入、验签、切槽重启、60 秒启动确认与回滚记录
+  tcp_relay/           单任务非阻塞数据 TLS/目标 TCP 双向转发、半关闭/空闲/背压
+  tunnel_client/       控制 TLS、鉴权、心跳、规则快照、OPEN/BIND、重连退避、统计
+boards/<profile>/      独立 sdkconfig.defaults、partitions.csv、board_config.h
+server/                Go 节点（命令行、配置校验、TLS、动态监听、会话、转发、限速）
+deploy/                config.example.json、yeebox.service、安装与回退说明
+tools/                 board 构建脚本、开发签名密钥脚本、发布打包脚本、每机身份/Cert 生成工具
+tests/protocol/        C/Go 共用协议测试向量与生成脚本
+```
 
-使用 `D:\Espressif` 自带 esptool（v4.12.dev1）自动进入下载模式读取，无需手动按 BOOT：
+## 构建固件
 
-| 项目 | 读取结果 |
-|---|---|
-| 芯片型号 | ESP32-S3 (QFN56)，revision v0.2 |
-| 特性 | Wi-Fi、BT 5 (LE)、双核 + LP Core、240MHz |
-| 晶振 | 40MHz |
-| Flash 容量 | **16MB** |
-| Flash ID | Manufacturer `68` / Device `4018` |
-| Flash 类型 | quad（4 线），eFuse 设定 |
-| Flash 电压 | 3.3V（eFuse 设定） |
-| PSRAM | **内置 8MB**（AP_3v3，八线 Octal PSRAM） |
-| MAC 地址 | `1c:29:04:4e:a7:60` |
-
-规格对应关系：
-
-- **N16** = 16MB Flash（实测 16MB ✅）
-- **R8** = 8MB PSRAM（实测 Embedded PSRAM 8MB ✅）
-
-## USB 连接情况
-
-| 项目 | 值 |
-|---|---|
-| 接入方式 | 板载 CH340 USB 转 UART 桥 |
-| USB VID:PID | `1A86:7523`（CH340，REV 0264） |
-| 串口 | `COM3`（重插后可能变化） |
-| 驱动 | `CH341SER_A64`，wch.cn，v3.9.2024.9（oem29.inf） |
-| 设备名称 | USB-SERIAL CH340 (COM3) |
-| 物理位置 | Port_#0002.Hub_#0002 |
-| 枚举时间 | 2026-12-29 14:57:02 |
-
-说明：
-
-- 板子当前插的是 **UART 口**（经过 CH340），不是 ESP32-S3 原生 USB 口。若插原生 USB 口，会枚举为 `VID_303A`（如 `303A:1001`，USB JTAG/serial）。
-- 刚插上时设备曾短暂显示 `Error`（驱动加载中），约数秒后变为正常 `COM3`。插上后稍等几秒再检测。
-- 系统里保留有该 CH340 的历史记录（`USB\VID_1A86&PID_7523\5&2453EFBA&0&2`），可用来判断板子之前是否连接过。
-
-## 软件环境（默认：`D:\Espressif`）
-
-| 工具 | 版本 / 位置 | 说明 |
-|---|---|---|
-| ESP-IDF | **v5.5.4**，`D:\Espressif\frameworks\esp-idf-v5.5.4` | 默认开发框架，IDF Id：`esp-idf-19bf15883d5988831b99b02a2227c33e` |
-| IDF Python 环境 | `D:\Espressif\python_env\idf5.5_py3.11_env\Scripts\python.exe`（Python 3.11.2） | 由 ESP-IDF 安装器管理，激活后为默认 `python` |
-| esptool（默认） | **v4.12.dev1**，`D:\Espressif\python_env\idf5.5_py3.11_env\Scripts\esptool.exe`（命令 `esptool.py` / `esptool.exe`） | v4 语法：`flash_id` |
-| 其他 IDF 工具 | `D:\Espressif\tools\`（xtensa-esp-elf、cmake、ninja、openocd、Git 2.44.0 等） | 由激活脚本加入 PATH |
-| 环境变量 | `IDF_TOOLS_PATH=D:\Espressif`（系统级已设置）；`IDF_PATH` 未全局设置，由激活脚本设置 | |
-| 备用（非默认） | 全局 Python 3.13.17 + pip 安装的 esptool v5.7.0（`python -m esptool`） | 早期检测时临时安装；v5 子命令为 `flash-id`。默认不使用 |
-
-### 激活 ESP-IDF 环境
-
-**PowerShell**（在项目目录打开新会话后执行）：
+先按原记录激活 ESP-IDF v5.5.4（必须带 `-IdfId`）：
 
 ```powershell
 . D:\Espressif\Initialize-Idf.ps1 -IdfId esp-idf-19bf15883d5988831b99b02a2227c33e
 ```
 
-> 必须带 `-IdfId` 参数（或先手动设置带末尾反斜杠的 `IDF_PATH`）。不传参数且 `IDF_PATH` 未设置时，脚本会把当前目录当作 ESP-IDF 根目录而报错。
-
-**cmd**：
-
-```bat
-D:\Espressif\idf_cmd_init.bat esp-idf-19bf15883d5988831b99b02a2227c33e
-```
-
-激活成功的标志：
-
-- `python --version` → `Python 3.11.2`，`where python` 首选 `D:\Espressif\python_env\idf5.5_py3.11_env\Scripts\python.exe`
-- `idf.py --version` → `ESP-IDF v5.5.4`
-- `esptool.py version` → `esptool.py v4.12.dev1`
-
-小提示：激活后 `idf.py` 是 PowerShell 函数（调用 `python tools\idf.py`）；若绕过函数直接运行 PATH 里的 `idf.py.exe` 包装器，它会显示自身版本 `v1.0.3`，不是 ESP-IDF 版本。
-
-## 常用命令（均在激活 ESP-IDF 环境后执行）
-
-检测串口（PowerShell）：
+首次本地构建需生成开发签名密钥（`keys/` 已被 `.gitignore` 忽略；**正式发布必须换用离线保管的私钥**）：
 
 ```powershell
-[System.IO.Ports.SerialPort]::GetPortNames()
+.\tools\setup-dev-keys.ps1
+.\tools\build.ps1 -Board s3-n16r8
+.\tools\build.ps1 -Board esp32-4m
 ```
 
-读取芯片与 Flash 信息：
+等价直接命令（每个板型使用独立 SDKCONFIG 与构建目录，避免沿用旧 `sdkconfig`/`build/`）：
 
 ```powershell
-esptool.py --chip esp32s3 --port COM3 --baud 115200 flash_id
+$env:IDF_TARGET='esp32s3'
+idf.py -B build-s3-n16r8 -D SDKCONFIG=sdkconfig.s3-n16r8 -D YB_BOARD=s3-n16r8 build
+$env:IDF_TARGET='esp32'
+idf.py -B build-esp32-4m -D SDKCONFIG=sdkconfig.esp32-4m -D YB_BOARD=esp32-4m build
 ```
 
-擦除 Flash（示例，慎用）：
+- 根 `CMakeLists.txt` 校验 `YB_BOARD` 与 `IDF_TARGET`，派生 `PROJECT_VER`（默认 `2.0.0`，格式 `主.次.修订`，可用 `-D YB_VERSION=x.y.z` 或 `PROJECT_VER` 环境变量覆盖；`tools/build.ps1 -Version x.y.z` 会同时传递两者并强制重新配置）与工程名。
+- 两个档案均开启 `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`、`CONFIG_SECURE_SIGNED_APPS_NO_SECURE_BOOT`、`CONFIG_SECURE_SIGNED_ON_UPDATE_NO_SECURE_BOOT` 与 RSA-3072 签名方案（IDF v5.5.4 对 ESP32-S3/ESP32 rev3+ 支持的方案）。经典 ESP32 档案要求芯片修订 ≥ v3.0。
+- 分区表严格按方案第 11 节：S3 为双 4 MiB OTA 槽 + `yb_cfg`（0x80000）；经典 ESP32 为双 0x1b0000 槽 + `otadata` @0x370000 + `yb_cfg` @0x372000。
+- Web 页面与 JS/CSS 通过 `EMBED_TXTFILES` 嵌入固件；`espressif/mdns` 作为托管组件由 `main/idf_component.yml` 拉取。
+
+### 固件内存核验
+
+激活 ESP-IDF 并构建后，运行 `python tools/firmware_memory.py` 检查两板的 ELF。只构建了一个板型时可加 `--board esp32-4m` 或 `--board s3-n16r8`。脚本读取静态段和 Xtensa 函数入口的栈帧大小。内联、调用链、库函数和中断都会影响实际余量。
+
+本轮构建使用 ESP-IDF v5.5.4。下表按字节比较优化前后的 ELF，静态 DRAM 取 `.dram0.data` 与 `.dram0.bss` 之和。
+
+| 板型 | 静态 DRAM | IRAM 代码 | 隧道控制函数栈帧 | 调度函数栈帧 |
+|---|---:|---:|---:|---:|
+| esp32-4m | 96,991 → 79,191 | 89,959 → 90,287 | 3,744 → 2,992 | 832 → 832 |
+| s3-n16r8 | 54,290 → 43,106 | 91,319 → 91,763 | 3,760 → 2,992 | 2,368 → 448 |
+
+两板均将速率统计并入系统监控，常驻任务栈合计少预留 2,048 B。每个转发会话复用下行缓冲接收 RST，少申请 1,024 B。HTTP 诊断栈帧从 3,648 B 降至 1,312 B，OTA 上传栈帧从 2,960 B 降至 1,424 B。函数栈帧的缩减增加了对应任务的安全余量，不能重复计入可用堆。
+
+登录管理页，在“设备与硬件”查看“关键任务最小剩余栈”。`GET /api/v1/system/status` 的 `stackMinFreeBytes` 按字节列出各常驻任务自启动以来的最低余量，数值越小越需要关注。`yb_hs_1`、`yb_hs_2` 区分握手任务，`relay_closed` 在首个转发会话结束后出现，取历次关闭回调时的最低余量。内部堆指标和资源准入均按可逐字节访问的内部 RAM 计算，排除只支持 32 位访问的区域。
+
+扩容前，在空闲、最大规则同步、满载转发、断线重连和恢复空闲后分别记录栈余量、`heap.internalFree`、`heap.internalMinFree` 和 `heap.internalLargest`。在无转发时再测试 Wi-Fi 扫描和 HTTPS 诊断。连续建拆会话后检查空闲堆与最大连续块能否恢复，历史最低值在重启前不会回升。详见 [T05、T27 验收场景](docs/YeeBox-ESP32-S3.md)。
+
+### 发布打包
 
 ```powershell
-esptool.py --chip esp32s3 --port COM3 erase_flash
+# 先构建对应板型，再打包（会校验签名、镜像大小、project_name 与版本）
+& "D:\Espressif\python_env\idf5.5_py3.11_env\Scripts\python.exe" tools\release.py --board s3-n16r8 --version 2.0.0
 ```
 
-ESP-IDF 工程流程（示例）：
+输出位于 `dist/<board>/<version>/`：
+
+- `factory/firmware/`：bootloader、分区表、`ota_data_initial.bin`、签名应用、按打包文件名重写的 `flasher_args.json` / `flash_args` / `flash_project_args`，以及按板型生成的烧录说明 `factory/README.txt`
+- `ota/yeebox-<board>-<version>.bin`、`.sha256` 与 `manifest.json`（仅签名应用，用于 Web OTA）
+- `dist/version-manifest.json`：汇总各板型/版本的烧录包、源码提交、构建时间与 SHA-256
+
+打包脚本内置自检（引用文件、分区偏移、镜像大小、摘要与签名），也可对已有包复核：`python tools/release.py --board <board> --version <version> --verify-only`。
+
+### 每机身份与出厂基线
 
 ```powershell
-idf.py set-target esp32s3
-idf.py build
-idf.py -p COM3 flash monitor
+$env:IDF_PATH="D:\Espressif\frameworks\esp-idf-v5.5.4"
+& "D:\Espressif\python_env\idf5.5_py3.11_env\Scripts\python.exe" tools\provision_device.py `
+  --mac 1c:29:04:4e:a7:60 --out dist\identity\xiaomi-board
 ```
 
-如果无法同步芯片，可手动进入下载模式：按住 `BOOT` 键不放 → 短按 `RESET`（或重新上电）→ 松开 `BOOT`，然后重试。
+生成 `factory-nvs.bin`（写入 `nvs` 分区偏移 `0x9000`，大小 `0x6000`），包含每机独立自签管理证书/私钥（SAN：`yeebox-<mac6>.local`、`192.168.4.1`、`192.168.50.1`、`172.20.4.1`）、证书 SHA-256 指纹和默认管理员密码 PBKDF2 出厂校验基线（`yb_factory` 命名空间）。开发未运行该工具时，固件首次启动会生成一次自签证书并保存到同一命名空间，便于联调，但不替代量产流程。恢复出厂只清空 `yb_cfg` 用户数据并恢复默认账户/菜单，保留管理证书私钥与出厂密码基线。
 
-备用方案（全局 Python 3.13 + pip esptool v5.7.0，不推荐日常使用）：
+## 首次配网与后台
 
-```powershell
-python -m esptool --chip esp32s3 --port COM3 --baud 115200 flash-id
+1. 首次启动（无 Wi-Fi 配置）或长按 BOOT 5 秒松开后开启 15 分钟配网热点 `YeeBox-<MAC末6位>`。热点密码为每窗口随机 16 位，只通过本地串口启动提示输出（与证书 SHA-256 指纹一起），不会出现在日志、网页或存储中。
+2. 连接热点后访问 `https://192.168.4.1/`（核对串口指纹）自动进入 `/setup` 免登录配网；配网窗口外或通过 STA 访问 `/setup`、`/api/v1/provision/*` 返回 403。
+3. 配网成功后热点保留 60 秒；页面显示管理地址 `https://yeebox-<mac6>.local/` 与 STA IP。首次启用穿透时绑定当前网络档案与网段；之后换网/新档案需登录后台确认网络（`POST /api/v1/tunnel/confirm-network`）。
+4. 后台登录地址 `/login`，固定管理员 `admin`，出厂默认密码 `admin123654!`（仅首次出厂/恢复出厂有效；修改后所有会话注销，重启/重新配网/OTA/恢复备份均保留新密码）。前端不内置密码、不自动填充。
+5. 长按 BOOT 12 秒松开后 10 秒内短按确认恢复出厂；复位启动期间不检测按键。
+
+## HTTPS 管理 API 与页面
+
+- 管理服务监听 TCP 443（`esp_https_server`，S3 最多 2 个、经典 ESP32 1 个会话，LRU 淘汰；仅本机/STA/AP 可达）。
+- 所有 `/api/v1/*` 响应为 `{requestId, revision, data|error}` JSON，`Cache-Control: no-store`；GET 配置返回强 ETag `"<revision>"`，持久化修改需 `If-Match`（缺失 428、过期 412）、同源 Origin/Host 与 `X-CSRF-Token`；敏感操作需 `POST /auth/confirm` 获取一次性 `X-Confirm-Token`（绑定会话、动作、revision，60 秒）。
+- 登录 Cookie `yb_session` 为 `Secure; HttpOnly; SameSite=Strict; Path=/`；最多 2 个会话，空闲 30 分钟 / 绝对 12 小时过期；按来源 5 分钟错 5 次冷却 5 分钟，另设全局每分钟 10 次失败上限。
+- 旧 `/api/*` 匿名接口（含 `/api/selftest`、`/api/reboot`）全部移除，统一返回 JSON 404。
+- 后台菜单：概览、Wi-Fi 管理、内网穿透、工具、系统管理，全部路由位于 `/admin#/...`；`GET/PUT /api/v1/system/menu` 支持显示/隐藏、排序（`order` 按父路径分组）、默认页与恢复默认，服务端校验未知/重复/跨父级/隐藏固定项/非法默认页。
+- OTA：`GET /api/v1/system/ota`、`POST /api/v1/system/ota`（`application/octet-stream` + 精确 `Content-Length` + CSRF + 确认票据），流式写入备用槽，每块 ≤4 KiB，单次 30 秒无数据或总耗时 10 分钟中止，验签失败/错板/旧版/超槽均不切槽；成功后返回 202 并重启，启动 60 秒确认窗口内自检通过才标记有效，否则回滚。
+
+## 隧道与 Go 节点
+
+- 协议 YB/1：12 字节大端头（magic `0x5942`、version 1、type、requestId、length），JSON 1..8192 字节、DATA 1..4096、FIN 0；首帧与 OPEN/READY/ERROR/RST 等小消息限 1024 字节；严格单对象 JSON（拒绝重复键/未知字段/尾随数据）。共享测试向量位于 `tests/protocol/vectors.json`。
+- 设备控制状态：`disabled → wait_network → wait_time → dialing → authenticating → syncing → online`，需复核时 `wait_review`；心跳 15s、suspect 30s、dead 45s；失败退避 1/2/4/8/16/32/60 秒 ±20%，60 秒在线清零；`DEVICE_BUSY` 5 秒加抖动重试至 60 秒；证书/时间错误 5 分钟重试；`AUTH_FAILED`/协议不兼容停止自动重试。
+- 规则同步：单未确认快照，5 秒同请求体重发一次，10 秒超时重连；新/变更/重试规则使用当前 `rev` 为 `gen`，未变规则保持 `gen`；`RULE_DOWN` 冻结该项并等待显式重试。
+- 数据面：每会话独立数据 TLS + BIND/READY，原生帧转发、半关闭 FIN、异常 RST、规则空闲超时、数据 TLS 5 秒预算、OPEN→READY 16 秒与节点硬上限 20 秒；S3 最多 2 个并行连接握手、经典 ESP32 1 个；每方向 8 KiB(S3)/4 KiB(经典) 环形缓冲；主动数据 TLS 与目标 TCP 开启 keepalive（60/15/3）与 `TCP_NODELAY`。
+- Go 节点（`server/`，管理端使用纯 Go SQLite 驱动，见 [初始化与备份](docs/YeeBox-Go管理端二次修改意见与SQLite实施方案.md)）：
+
+```bash
+cd server
+go test ./...
+go vet ./...
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o yeebox-server ./cmd/yeebox-server
+# Windows 下可交互生成设备令牌（只显示一次）
+go run ./cmd/yeebox-server token new
+# 校验部署配置（deploy/config.example.json 的占位摘要/证书路径需替换）
+go run ./cmd/yeebox-server check -config ../deploy/config.example.json
 ```
 
-## 排障记录（2026-12-29）
+面向 `link.pubapp.dev` 的默认部署（Debian 12 + Nginx 分发 `/boss` Web 管理控制台、用户名 + 密码登录 + Cloudflare DNS-01）见 `deploy/LINK-PUBAPP.md`；更多部署与回退说明见 `deploy/INSTALL.md` 与 `deploy/yeebox.service`（`ExecStartPre` 校验配置、`SIGHUP` 热重载、`SIGTERM` 10 秒排空）。
 
-- 多次检测时串口为空、USB 无新设备，说明电脑未在 USB 层面看到板子，而非驱动问题。
-- 成功识别前，注册表中已存在一条 CH340 的离线（phantom）记录，说明该 USB 口此前连接过 CH340 设备。
-- 14:56 复查时 CH340 首次重新出现（短暂 Error 状态），14:57:02 驱动加载完成后稳定为 `COM3`，esptool 随即读取成功。
-- `Initialize-Idf.ps1` 不带参数会失败（见上文“激活 ESP-IDF 环境”）；使用 `-IdfId` 后可正常激活，`esptool.py` 读取板子成功。
+## 开发自检与限制说明
 
-## 固件项目：`esp32s3-panel`（板子自检 + Wi-Fi 扫描 + 网页仪表盘）
-
-固件 v1.0.0，已编译并烧录到开发板通过启动自检。
-
-### 功能
-
-- **板子自检**：串口日志 + 网页展示芯片型号/版本、CPU 主频、Flash/PSRAM 容量、内部 RAM、空闲堆、MAC、IDF/固件版本、复位原因、运行时间、芯片温度；一键「运行内存自检」实测 PSRAM（2MB 缓冲区）与内部 RAM（32KB）的写入 / 拷贝带宽并校验数据。
-- **Wi-Fi 扫描器**：网页异步扫描 2.4GHz 频段，按信号强度排序列出 SSID、RSSI、信道、加密方式；页面打开且无历史结果时自动扫描一次。**点击任意扫描结果会弹出连接框，只需输入密码即可直连（无需手动输入 Wi-Fi 名称）**，开放网络直接点「连接」；隐藏网络可在上方表单手动输入。
-- **网页仪表盘**：每 3 秒自动刷新状态，响应式布局，手机/电脑浏览器均可访问；**支持亮色 / 暗色主题**：右上角「☀ 亮色 / 🌙 暗色」按钮一键切换，首次访问跟随系统主题（`prefers-color-scheme`），手动选择保存在浏览器 `localStorage`（key：`esp32s3-panel-theme`），页面头部内联脚本提前设置主题避免闪烁，`color-scheme` 同步原生控件配色。
-- **Wi-Fi 连接管理**：SoftAP 始终开启；网页填写 SSID/密码连接路由器，凭据保存在 NVS（掉电不丢），失败自动重试（3 秒间隔），支持「忘记网络」。**已配置的 Wi-Fi 名称会自动回填到「Wi-Fi 状态与连接」的 SSID 输入框和「当前 Wi-Fi（SSID）」卡片**（即使当前未连接也会显示）；SSID 与已保存配置一致且密码留空时，表示沿用已保存密码重新连接。
-- **RGB LED 控制**：板载 WS2812，支持 关闭 / 常亮 / 呼吸 / 彩虹 四种模式、颜色选择器与预设色、亮度 0–100%、GPIO 引脚切换（默认 GPIO48，可切 GPIO38 等，保存在 NVS）；短按 **BOOT 键** 可开关 LED。
-- 支持网页一键重启设备。
-
-### 使用方法
-
-1. 手机或电脑连接板子热点：
-   - SSID：`ESP32S3-Panel`
-   - 密码：`esp32s3ap`
-2. 浏览器打开 `http://192.168.4.1`
-3. 页面打开后会自动扫描热点（也可点「开始扫描」）。在「Wi-Fi 扫描器」中**点击家里的 2.4GHz 网络**（**ESP32-S3 不支持 5GHz**），在弹出的密码框里输入密码（可点「显示」查看）后点「连接」；开放网络直接点「连接」即可。连接结果（成功后的 IP 或失败原因）会显示在弹窗里。隐藏网络可在上方表单手动输入名称和密码。
-4. 连接成功后，在同一局域网下也可以用板子获取到的 IP 访问；SoftAP 热点仍保持开启，随时可回到 `192.168.4.1` 管理。
-5. 若 RGB 灯不亮或颜色异常，在「数据引脚」里换成 GPIO38 再试。
-
-### 烧录命令
-
-```powershell
-. D:\Espressif\Initialize-Idf.ps1 -IdfId esp-idf-19bf15883d5988831b99b02a2227c33e
-cd D:\MyProjects\ESP32-S3-N16R8
-idf.py build
-idf.py -p COM3 flash
-idf.py -p COM3 monitor      # Ctrl+] 退出
-```
-
-### 工程结构与配置
-
-```
-CMakeLists.txt        # 工程配置（PROJECT_VER = 1.0.0）
-sdkconfig.defaults    # 16MB Flash、8MB Octal PSRAM @80MHz、240MHz CPU、1kHz tick
-partitions.csv        # nvs 24KB + phy_init 4KB + factory 3MB
-main/
-  main.c              # 入口：NVS 初始化、模块启动
-  board_info.c/.h     # 芯片/内存信息、温度传感器、内存带宽自检
-  led_rgb.c/.h        # WS2812 RMT 驱动、动画任务、BOOT 键、引脚校验（避开 Flash/PSRAM/USB/UART 引脚）
-  wifi_mgr.c/.h       # APSTA 管理、NVS 凭据、异步扫描任务、自动重连
-  web_server.c/.h     # HTTP 服务器与 JSON API
-  www/index.html      # 内嵌的单页仪表盘（原生 JS，无外部依赖）
-```
-
-### HTTP API
-
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/` | 仪表盘页面 |
-| GET | `/api/info` | 板子信息 + Wi-Fi 状态 + LED 状态 + 扫描元数据 |
-| POST | `/api/scan` | 启动异步扫描 |
-| GET | `/api/scan/results` | 扫描状态与结果列表 |
-| POST | `/api/wifi` | `{"ssid":"...","password":"..."}` 保存并连接（开放网络 `password` 传空字符串；**省略 `password` 字段**时：若 SSID 与已保存的一致则沿用已保存密码，否则按开放网络处理） |
-| POST | `/api/wifi/forget` | 忘记已保存的网络并断开 |
-| POST | `/api/led` | `{"mode":"off|solid|breath|rainbow","r":0-255,"g":..,"b":..,"brightness":0-100,"pin":48}` 字段均可选 |
-| GET | `/api/selftest` | 运行 PSRAM / 内部 RAM 带宽自检 |
-| POST | `/api/reboot` | 重启设备 |
-
-### 启动自检实测（串口日志）
-
-```
-Chip        : ESP32-S3 rev v0.2, 2 cores @ 240 MHz
-Flash       : 16 MB          (spi_flash: boya, 80MHz)
-PSRAM       : 8 MB           (octal_psram: 64 Mbit, 80MHz, SPI SRAM memory test OK)
-Internal RAM: free 305 KB / total 363 KB
-Heap total  : free 8463 KB
-Chip temp   : ~32–34 C
-SoftAP      : ESP32S3-Panel / esp32s3ap at 192.168.4.1 (DHCP server started)
-LED         : WS2812 output on GPIO48
-HTTP server : started on port 80 (9 handlers)
-```
-
-### 开发过程中修过的问题
-
-- `EMBED_TXTFILES "www/index.html"` 生成的是 `_binary_index_html_start/_end`（路径被剥离），链接脚本按此符号引用。
-- SoftAP 密码最初写成 7 位 `esp32s3`，WPA2 要求 ≥8 位，导致 `ESP_ERR_WIFI_PASSWORD` 反复重启；已改为 9 位 `esp32s3ap`。
-- 固件应用版本通过顶层 `CMakeLists.txt` 中 `set(PROJECT_VER "1.0.0")` 写入 `esp_app_desc`。
-- **交互优化**：扫描列表整行可点击 → 弹出连接框（显示 SSID / 信道 / 加密方式 / RSSI / BSSID，密码框支持「显示/隐藏」、回车提交、Esc 关闭）；连接中显示进度，成功显示 IP，失败显示原因（如密码错误、找不到网络）并可重试；打开页面无历史结果时自动扫描一次。
-- **亮色/暗色主题**：全部颜色改为 CSS 变量（`--bg`、`--panel`、`--input-bg`、`--text`、`--ok/--warn/--bad` 等），`:root` 为暗色、`html[data-theme="light"]` 覆盖为亮色；已用 Chrome 无头模式在 1280px 桌面（暗/亮）和 390px 手机模拟（亮色、无横向溢出、弹窗、切换持久化）下截图验证；标题栏布局补了 `.head-right`，自检卡片最小列宽由 205px 调到 150px 以适配窄屏双列，MAC 值加 `nowrap` 防止折行。
-
-## 待办 / 下一步
-
-- [x] 初始化 ESP-IDF 工程（目标芯片 `esp32s3`），验证 16MB Flash 与 8MB PSRAM
-- [x] 板子自检 + Wi-Fi 扫描 + 网页仪表盘 + RGB LED 控制，编译烧录通过
-- [x] 浏览器实测扫描热点（扫描列表已可使用）
-- [x] 已配置的 Wi-Fi 名称在状态卡片和输入框中回填；密码留空沿用已保存密码
-- [x] 网页支持亮色 / 暗色主题切换并持久化（Chrome 桌面 1280px + 移动 390px 模拟渲染验证）
-- [ ] 重新通过弹窗输入正确的热点密码连接路由器：当前 NVS 已保存 SSID `Xiaomi 17 Pro Max`，但串口日志显示认证失败 `STA disconnected, reason 202 (AUTH_FAIL)`（多半是密码不对），板子每 3 秒自动重试
-- [ ] 实测确认板载 RGB 灯所在引脚（默认 GPIO48）及显示效果
+- 已在本机验证：`s3-n16r8` 与 `esp32-4m` 目标固件构建、RSA-3072 应用签名与 `release.py` 验签打包；`provision_device.py` 生成 24 KiB NVS 身份镜像；Go 节点 `go vet ./...` / `go test ./...` 全部通过（含共享协议向量、配置/鉴权/转发/限速/重载/回滚场景集成测试）。
+- 本仓库未包含真机验收报告；T01–T28（特别是 T14–T28 双板 OTA/回滚、穿透稳定性、弱网与长连接）需按方案第 12 节在实物板、独立 Go 节点、授权/拒绝来源与受控内网服务上逐项记录。
+- 开发回退说明：`POST /system/ota` 切槽后新槽若 60 秒内未通过自检会调用 `esp_ota_mark_app_invalid_rollback_and_reboot()`；若回退 API 本身失败，设备保持当前镜像、记录 `OTA_ROLLED_BACK` 并进入错误状态，需通过串口按第 11/5.2 节流程恢复，不会进入自动重启循环。
+- `tests/protocol/vectors_c.h` 由 `generate_c_header.py` 从 `vectors.json` 生成；`tests/protocol/test_vectors_c.c` 可由任意 host gcc/clang/zig cc 配合 IDF cJSON 编译运行（文件头注释给出编译命令）。本机已验证标准协议容量与 `esp32-4m` 板型容量均 `ALL PASS`；Go 侧直接读取同一 `vectors.json` 执行逐字节校验。
+- 第一阶段/第二阶段实现与测试证据见 `docs/YeeBox-第一阶段第二阶段实施报告.md`；真机与双板 T01～T28 验收仍需按主方案第 12 节执行。

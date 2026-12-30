@@ -1,0 +1,25 @@
+[Unit]
+Description=YeeBox TCP relay and management console
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=yeebox
+Group=yeebox
+StateDirectory=yeebox
+StateDirectoryMode=0700
+ExecStartPre=/usr/local/bin/yeebox-server check -config /etc/yeebox/config.json -admin-config /etc/yeebox/admin.json
+ExecStart=/usr/local/bin/yeebox-server serve -config /etc/yeebox/config.json -admin-config /etc/yeebox/admin.json
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

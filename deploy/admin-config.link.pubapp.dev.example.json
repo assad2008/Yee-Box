@@ -1,0 +1,8 @@
+{
+  "listen": "127.0.0.1:9443",
+  "origin": "https://link.pubapp.dev",
+  "certFile": "/etc/yeebox/admin/fullchain.pem",
+  "keyFile": "/etc/yeebox/admin/privkey.pem",
+  "stateDir": "/var/lib/yeebox",
+  "mode": "manage"
+}

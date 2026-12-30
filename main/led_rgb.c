@@ -3,11 +3,14 @@
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "driver/rmt_tx.h"
-#include "driver/gpio.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "nvs.h"
+#include "board_config.h"
+
+#if YB_BOARD_HAS_RGB
+#include "driver/rmt_tx.h"
+#include "driver/gpio.h"
 
 static const char *TAG = "led_rgb";
 
@@ -15,7 +18,6 @@ static const char *TAG = "led_rgb";
 #define LED_NVS_KEY_PIN  "led_pin"
 #define LED_RMT_RES_HZ   (10 * 1000 * 1000)   /* 10 MHz, 1 tick = 0.1 us */
 
-#define BOOT_BTN_GPIO    0
 #define LED_TASK_PERIOD_MS 20
 
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -269,10 +271,6 @@ static void led_task(void *arg)
 {
     uint8_t last_r = 255, last_g = 255, last_b = 255;
 
-    /* BOOT button debounce state */
-    int btn_prev = gpio_get_level(BOOT_BTN_GPIO);
-    int btn_cnt = 0;
-
     for (;;) {
         /* 1. handle pin change request */
         int req = s_req_pin;
@@ -287,32 +285,7 @@ static void led_task(void *arg)
             }
         }
 
-        /* 2. BOOT button toggles LED off / restore previous mode */
-        int cur = gpio_get_level(BOOT_BTN_GPIO);
-        if (cur != btn_prev) {
-            if (++btn_cnt >= 3) {          /* stable for ~60ms */
-                btn_prev = cur;
-                btn_cnt = 0;
-                if (cur == 0) {
-                    led_mode_t now;
-                    taskENTER_CRITICAL(&s_mux);
-                    now = s_state.mode;
-                    if (now == LED_MODE_OFF) {
-                        s_state.mode = s_prev_mode;
-                    } else {
-                        s_prev_mode = now;
-                        s_state.mode = LED_MODE_OFF;
-                    }
-                    taskEXIT_CRITICAL(&s_mux);
-                    ESP_LOGI(TAG, "BOOT pressed -> LED %s",
-                             (now == LED_MODE_OFF) ? "on" : "off");
-                }
-            }
-        } else {
-            btn_cnt = 0;
-        }
-
-        /* 3. compute output for this frame */
+        /* 2. compute output for this frame */
         led_state_t st;
         led_rgb_get_state(&st);
 
@@ -356,16 +329,6 @@ static void led_task(void *arg)
 
 esp_err_t led_rgb_init(int default_pin)
 {
-    /* BOOT button as input with pull-up */
-    gpio_config_t io = {
-        .pin_bit_mask = 1ULL << BOOT_BTN_GPIO,
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_ENABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    gpio_config(&io);
-
     int pin = load_pin_from_nvs();
     if (!led_rgb_valid_pin(pin)) {
         pin = led_rgb_valid_pin(default_pin) ? default_pin : LED_RGB_DEFAULT_GPIO;
@@ -376,10 +339,40 @@ esp_err_t led_rgb_init(int default_pin)
     taskEXIT_CRITICAL(&s_mux);
     s_req_pin = pin;    /* LED task performs the initial RMT setup on this pin */
 
-    BaseType_t ok = xTaskCreate(led_task, "led_rgb", 4096, NULL, 4, NULL);
+    BaseType_t ok = xTaskCreate(led_task, "led_rgb", 3072, NULL, 4, NULL);
     if (ok != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
     ESP_LOGI(TAG, "LED task started (saved/default pin GPIO%d)", pin);
     return ESP_OK;
 }
+
+#else /* !YB_BOARD_HAS_RGB */
+
+bool led_rgb_valid_pin(int gpio) { (void)gpio; return false; }
+esp_err_t led_rgb_init(int default_pin) { (void)default_pin; return ESP_OK; }
+esp_err_t led_rgb_request_pin(int gpio) { (void)gpio; return ESP_ERR_NOT_SUPPORTED; }
+void led_rgb_set_mode(led_mode_t mode) { (void)mode; }
+void led_rgb_set_color(uint8_t r, uint8_t g, uint8_t b) { (void)r; (void)g; (void)b; }
+void led_rgb_set_brightness(uint8_t pct) { (void)pct; }
+void led_rgb_get_state(led_state_t *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->mode = LED_MODE_OFF;
+    out->pin = -1;
+}
+cJSON *led_rgb_state_json(void)
+{
+    cJSON *o = cJSON_CreateObject();
+    if (!o) return NULL;
+    cJSON_AddStringToObject(o, "mode", "off");
+    cJSON_AddNumberToObject(o, "r", 0);
+    cJSON_AddNumberToObject(o, "g", 0);
+    cJSON_AddNumberToObject(o, "b", 0);
+    cJSON_AddNumberToObject(o, "brightness", 0);
+    cJSON_AddNumberToObject(o, "pin", -1);
+    return o;
+}
+
+#endif

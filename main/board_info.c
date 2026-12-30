@@ -5,22 +5,29 @@
 #include <stdlib.h>
 
 #include "sdkconfig.h"
+#include "board_config.h"
 #include "esp_log.h"
 #include "esp_chip_info.h"
 #include "esp_mac.h"
 #include "esp_flash.h"
+#if YB_BOARD_HAS_PSRAM
 #include "esp_psram.h"
+#endif
 #include "esp_timer.h"
 #include "esp_system.h"
 #include "esp_idf_version.h"
 #include "esp_app_desc.h"
 #include "esp_heap_caps.h"
+#if YB_BOARD_HAS_TEMP_SENSOR
 #include "driver/temperature_sensor.h"
+#endif
 
 static const char *TAG = "board";
 
+#if YB_BOARD_HAS_TEMP_SENSOR
 static temperature_sensor_handle_t s_tsens;
 static bool s_tsens_ready;
+#endif
 
 static const char *reset_reason_str(esp_reset_reason_t r)
 {
@@ -58,6 +65,7 @@ static const char *chip_model_str(esp_chip_model_t model)
     }
 }
 
+#if YB_BOARD_HAS_TEMP_SENSOR
 static bool temp_sensor_init_once(void)
 {
     if (s_tsens_ready) {
@@ -79,9 +87,11 @@ static bool temp_sensor_init_once(void)
     s_tsens_ready = true;
     return true;
 }
+#endif
 
 bool board_read_temp(float *out_celsius)
 {
+#if YB_BOARD_HAS_TEMP_SENSOR
     if (!out_celsius || !temp_sensor_init_once()) {
         return false;
     }
@@ -91,6 +101,10 @@ bool board_read_temp(float *out_celsius)
     }
     *out_celsius = t;
     return true;
+#else
+    (void)out_celsius;
+    return false;
+#endif
 }
 
 static uint32_t flash_size_mb(void)

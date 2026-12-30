@@ -1,0 +1,8 @@
+# YeeBox partition layout esp32-4m-p1
+# Name,Type,SubType,Offset,Size,Flags
+nvs,data,nvs,0x9000,0x6000,
+phy_init,data,phy,0xf000,0x1000,
+ota_0,app,ota_0,0x10000,0x1b0000,
+ota_1,app,ota_1,0x1c0000,0x1b0000,
+otadata,data,ota,0x370000,0x2000,
+yb_cfg,data,nvs,0x372000,0x80000,

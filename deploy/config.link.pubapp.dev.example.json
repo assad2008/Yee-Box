@@ -1,0 +1,12 @@
+{
+  "listen": "0.0.0.0:7443",
+  "publicBind": "0.0.0.0",
+  "certFile": "/etc/yeebox/fullchain.pem",
+  "keyFile": "/etc/yeebox/privkey.pem",
+  "reservedPorts": [22, 80, 443, 7443, 9443],
+  "maxSessions": 64,
+  "maxPending": 16,
+  "maxQueued": 32,
+  "queueTimeoutMs": 1500,
+  "policyFile": "/var/lib/yeebox/data/yeebox.db"
+}

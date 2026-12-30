@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>管理后台 - YeeBox</title>
+<script>(function(){try{var t=localStorage.getItem('yeebox-theme');if(!t){t=matchMedia('(prefers-color-scheme: light)').matches?'light':'dark';}document.documentElement.dataset.theme=t;}catch(e){}})();</script>
+<link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+<div id="app" class="hidden">
+  <header class="topbar">
+    <button class="mobile-only" id="drawerBtn" type="button" aria-label="菜单">☰</button>
+    <div class="brand" id="deviceName">YeeBox</div>
+    <div class="status-chips">
+      <span class="badge" id="chipWifi">Wi-Fi …</span>
+      <span class="badge" id="chipTunnel">穿透 …</span>
+    </div>
+    <button class="theme-btn" id="themeBtn" type="button" title="切换主题">🌓</button>
+    <select id="accountMenu" aria-label="账户菜单" style="width:auto;min-height:32px;padding:4px 8px">
+      <option value="admin">admin</option>
+      <option value="password">修改密码</option>
+      <option value="logout">退出登录</option>
+    </select>
+  </header>
+  <div class="drawer-backdrop" id="drawerBackdrop"></div>
+  <div class="layout">
+    <aside class="sidebar" id="sidebar"></aside>
+    <main class="content" id="view">
+      <div class="card">正在检查会话…</div>
+    </main>
+  </div>
+</div>
+<div id="modalRoot"></div>
+<div class="toast-wrap" id="toastRoot"></div>
+<script type="module" src="/assets/admin.js"></script>
+</body>
+</html>

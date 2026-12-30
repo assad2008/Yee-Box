@@ -1,0 +1,36 @@
+# YeeBox board profile: s3-n16r8 (ESP32-S3, 16 MiB Flash, 8 MiB octal PSRAM)
+CONFIG_IDF_TARGET="esp32s3"
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="boards/s3-n16r8/partitions.csv"
+
+# PSRAM: 8MB Octal (R8)
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
+# Allow large, non-DMA application structures (rules, scheduled tasks, jobs,
+# scan cache) to live in PSRAM via EXT_RAM_BSS_ATTR and keep internal RAM free.
+CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
+# Keep mDNS task stack and dynamic memory in PSRAM, and move non-ISR FreeRTOS
+# functions to Flash so shared D/IRAM stays available for internal heap.
+CONFIG_MDNS_TASK_CREATE_FROM_SPIRAM=y
+CONFIG_MDNS_MEMORY_ALLOC_SPIRAM=y
+CONFIG_FREERTOS_PLACE_FUNCTIONS_INTO_FLASH=y
+
+# Software-signed application.  ESP-IDF v5.5.4 supports RSA-3072 secure boot
+# v2 signatures on ESP32-S3; the private key stays on the offline release host.
+CONFIG_SECURE_SIGNED_APPS_RSA_SCHEME=y
+CONFIG_SECURE_BOOT_SIGNING_KEY="keys/s3-n16r8-signing-key.pem"
+
+# Socket budget from section 11.2
+CONFIG_LWIP_MAX_SOCKETS=24
+CONFIG_LWIP_MAX_ACTIVE_TCP=32
+CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN=16384
+CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN=4096
+# Put mbedTLS allocations in the 8 MiB PSRAM so the internal heap can serve
+# several concurrent HTTPS admin connections without mbedtls_ssl_setup failures.
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y

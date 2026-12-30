@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Wi-Fi 配网 - YeeBox</title>
+<script>(function(){try{var t=localStorage.getItem('yeebox-theme');if(!t){t=matchMedia('(prefers-color-scheme: light)').matches?'light':'dark';}document.documentElement.dataset.theme=t;}catch(e){}})();</script>
+<link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+<div class="standalone">
+  <header>
+    <div>
+      <h1>Wi-Fi 配网</h1>
+      <div class="small muted">仅支持 2.4 GHz Wi-Fi · 剩余时间 <b id="expires">--</b></div>
+    </div>
+    <div class="row">
+      <button class="theme-btn" id="themeBtn" type="button">切换主题</button>
+      <a class="btn" href="/login">后台登录</a>
+    </div>
+  </header>
+  <div id="msg" class="banner warn hidden"></div>
+
+  <div class="card">
+    <div class="row between">
+      <h2>附近网络</h2>
+      <div class="row">
+        <button type="button" id="scanBtn">扫描网络</button>
+      </div>
+    </div>
+    <div class="small muted" id="scanMeta">点击「扫描网络」查找可用 Wi-Fi。</div>
+    <div id="scanList" class="list" style="margin-top:8px"></div>
+  </div>
+
+  <div class="card">
+    <h2>连接 Wi-Fi</h2>
+    <div class="row between">
+      <div class="check"><input type="checkbox" id="manualToggle"><label for="manualToggle" style="margin:0;color:var(--text)">手动输入隐藏网络</label></div>
+    </div>
+    <form id="connectForm" autocomplete="off">
+      <label for="ssid">Wi-Fi 名称</label>
+      <input type="text" id="ssid" maxlength="32" required placeholder="选择上方网络或手动输入">
+      <label for="security">安全类型</label>
+      <select id="security">
+        <option value="wpa2">WPA2</option>
+        <option value="wpa3">WPA3</option>
+        <option value="open">开放网络（无密码）</option>
+      </select>
+      <div id="pwBlock">
+        <label for="password">密码</label>
+        <div class="pw-wrap">
+          <input type="password" id="password" maxlength="63" autocomplete="new-password">
+          <button type="button" id="showPw">显示</button>
+        </div>
+      </div>
+      <div class="check" id="hiddenBlock"><input type="checkbox" id="hidden"><label for="hidden" style="margin:0;color:var(--text)">隐藏网络</label></div>
+      <div class="small muted">换网会中断现有内网穿透连接。</div>
+      <div class="actions" style="margin-top:12px">
+        <button class="primary" type="submit" id="connectBtn">连接并保存</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="card hidden" id="resultCard">
+    <h2 id="resultTitle">试连结果</h2>
+    <div id="resultBody"></div>
+  </div>
+</div>
+<script type="module" src="/assets/setup.js"></script>
+</body>
+</html>
